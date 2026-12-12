@@ -64,6 +64,15 @@
 
 ---
 
+### ❓ 常见问题 (FAQ)
+
+- **同步日志出现 `errno: 20020` / 切换为逐目录扫描是怎么回事？需要额外开通权限吗？**
+  - **这是正常设计，无需额外付费或申请企业权限，也不会影响同步完整性。**
+  - 百度网盘开放平台对部分个人开发者应用或非应用专属沙箱目录（`/apps/<应用名称>/`）限制了 `xpan/multimedia?method=listall` 递归列举接口，调用时会返回 `errno: 20020`。
+  - 插件遇到该限制时会自动降级为标准的 `xpan/file?method=list` 受控并发逐目录扫描，并**持久化记住当前应用与路径的降级状态**（后续重启与同步不再重复探测或反复告警）。如需使用单次递归列举加速，可将“网盘端根目录”设置在开放平台控制台对应的应用目录（`/apps/<你的应用名称>/...`）下。
+
+---
+
 ### 🛠️ 安装方式
 
 #### 方式 1：Obsidian 官方社区插件市场（推荐）
@@ -147,6 +156,15 @@ npm run build
    - Install **Baidu Netdisk Sync** from the Obsidian Community Store.
    - Open plugin settings -> click **Import configuration**, paste the code, enter your PIN, and submit.
    - You're instantly connected and ready to sync across all devices!
+
+---
+
+### ❓ Frequently Asked Questions
+
+- **Why does the sync log mention `errno: 20020` and falling back to directory scan? Do I need extra API permissions?**
+  - **This is expected behavior. No extra paid plan or enterprise permission is required, and sync integrity is completely unaffected.**
+  - Baidu Netdisk Open Platform restricts the recursive `xpan/multimedia?method=listall` endpoint (`errno: 20020`) for some personal developer apps or paths outside the app's sandbox folder (`/apps/<your_app_name>/`).
+  - The plugin automatically falls back to bounded-parallel `xpan/file?method=list` directory scanning and **persists this preference per app/path** so restarts and future syncs skip repeated probes and warnings. If you want to try single-call recursive listing, configure the remote root directory under your app's sandbox path (`/apps/<your_app_name>/...`).
 
 ---
 

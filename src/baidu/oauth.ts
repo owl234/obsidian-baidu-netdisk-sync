@@ -77,6 +77,7 @@ export class BaiduOAuthManager {
     settings.accessToken = tokenData.access_token;
     settings.refreshToken = tokenData.refresh_token;
     settings.tokenExpiresAt = now + expiresInMs;
+    settings.listallUnsupportedCache = {};
     await this.saveSettings(settings);
 
     return tokenData;

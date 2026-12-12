@@ -214,6 +214,9 @@ export class ImportConfigModal extends Modal {
               clearKeyCache();
             }
 
+            this.plugin.settings.listallUnsupportedCache = {};
+            this.plugin.client.clearListallUnsupportedCache();
+
             await this.plugin.saveSettings();
             this.plugin.resetInterval();
 

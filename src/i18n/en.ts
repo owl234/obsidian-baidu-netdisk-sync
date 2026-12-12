@@ -105,6 +105,7 @@ export const en = {
   "engine.conflictPreserved": "Conflict preserved for {path}; backup saved to {conflictPath}",
   "engine.skippedMaxSize": "Skipped oversized file ({sizeMB} MB > limit {limitMB} MB): {path}",
   "engine.listallFallback": "Recursive listing unavailable (errno: {errno}); falling back to directory scan.",
+  "engine.listallFallbackScope": "Recursive listing is not permitted for this app or path (errno: 20020). Switched to directory scan and saved this preference; no extra permissions are required and sync integrity is unaffected.",
   "engine.vaultTimeoutProbing": "Local file operation timed out ({op}, {seconds}s); probing filesystem bridge...",
   "engine.bridgeProbeAlive": "Filesystem bridge is responsive; skipping timed-out operation ({op}).",
   "engine.bridgeDeadlock": "Local filesystem bridge stopped responding. Sync was paused safely after saving the latest checkpoint. Please restart Obsidian to resume.",
@@ -185,7 +186,7 @@ export const en = {
 
   "settings.sec3.heading": "3. Storage path and conflict policy",
   "settings.remotePath.name": "Remote root directory",
-  "settings.remotePath.desc": "Absolute path on Baidu Netdisk for this vault (e.g. /apps/obsidian_vault)",
+  "settings.remotePath.desc": "Absolute path on Baidu Netdisk for this vault (e.g. /apps/obsidian_vault). For personal developer apps, placing it under /apps/<your_app_name>/ is recommended; if recursive listing returns errno 20020, the plugin automatically remembers and safely falls back to parallel directory scanning.",
   "settings.conflict.name": "Conflict resolution strategy",
   "settings.conflict.desc": "Choose how concurrent edits on multiple devices are handled",
   "settings.conflict.optCopy": "Create conflict copy (recommended, zero data loss)",

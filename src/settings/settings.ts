@@ -32,6 +32,9 @@ export interface BaiduSyncSettings {
   // Local device identity (never exported/overwritten during pairing)
   deviceId: string;
 
+  // Internal runtime capability cache (never exported/overwritten during pairing)
+  listallUnsupportedCache: Record<string, number>;
+
   // E2EE
   enableE2EE: boolean;
   e2eePassword: string;
@@ -73,6 +76,7 @@ export const DEFAULT_SETTINGS: BaiduSyncSettings = {
   staleSyncThresholdDays: 30,
 
   deviceId: "",
+  listallUnsupportedCache: {},
 
   enableE2EE: false,
   e2eePassword: "",

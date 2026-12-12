@@ -24,6 +24,48 @@ import { t } from "../i18n";
 const FILEMETAS_BATCH_SIZE = 100;
 const DELETE_BATCH_SIZE = 100;
 const LIST_PAGE_LIMIT = 1000;
+export const MAX_BFS_CONCURRENCY = 3;
+export const LISTALL_UNSUPPORTED_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const MAX_LISTALL_CACHE_ENTRIES = 20;
+
+export function buildListallCacheKey(appKey: string, cleanPath: string): string {
+  const trimmedKey = (appKey || "").trim();
+  const normalizedPath = (cleanPath || "/").normalize("NFC");
+  return `${trimmedKey}::${normalizedPath}`;
+}
+
+export function pruneListallUnsupportedCache(
+  cache: Record<string, number> | undefined,
+  now: number = Date.now(),
+  maxEntries: number = MAX_LISTALL_CACHE_ENTRIES
+): Record<string, number> {
+  if (!cache || typeof cache !== "object" || Array.isArray(cache)) {
+    return {};
+  }
+
+  const validEntries: Array<[string, number]> = [];
+  for (const [key, ts] of Object.entries(cache)) {
+    if (
+      typeof ts === "number" &&
+      Number.isFinite(ts) &&
+      ts > 0 &&
+      now - ts < LISTALL_UNSUPPORTED_TTL_MS
+    ) {
+      validEntries.push([key, ts]);
+    }
+  }
+
+  if (validEntries.length > maxEntries) {
+    validEntries.sort((a, b) => b[1] - a[1]);
+    validEntries.length = maxEntries;
+  }
+
+  const pruned: Record<string, number> = {};
+  for (const [key, ts] of validEntries) {
+    pruned[key] = ts;
+  }
+  return pruned;
+}
 
 interface RetryOptions {
   expectJson: boolean;
@@ -34,8 +76,16 @@ interface RetryOptions {
 export interface BaiduClientOptions {
   delayFn?: DelayFn;
   onWarn?: (message: string) => void;
+  onInfo?: (message: string) => void;
   requestTimeoutMs?: number;
+  getConcurrency?: () => number;
+  isListallUnsupported?: (cleanPath: string) => boolean;
+  markListallUnsupported?: (cleanPath: string) => void | Promise<void>;
 }
+
+type RecursiveListOutcome =
+  | { status: "ok"; items: BaiduFileItem[] }
+  | { status: "fallback"; isScopeUnsupported: boolean };
 
 class RetryableRequestError extends Error {
   constructor(message: string) {
@@ -76,8 +126,12 @@ function decodeSmallBufferToUtf8(buffer: ArrayBuffer): string {
 export class BaiduClient {
   private delayFn: DelayFn;
   private onWarn?: (message: string) => void;
+  private onInfo?: (message: string) => void;
   private requestTimeoutMs: number;
-  private listallUnsupportedPaths = new Set<string>();
+  private getConcurrency?: () => number;
+  private isListallUnsupported?: (cleanPath: string) => boolean;
+  private markListallUnsupported?: (cleanPath: string) => void | Promise<void>;
+  private listallUnsupportedPaths = new Map<string, number>();
 
   constructor(
     private oauth: BaiduOAuthManager,
@@ -86,7 +140,15 @@ export class BaiduClient {
   ) {
     this.delayFn = options.delayFn ?? defaultDelay;
     this.onWarn = options.onWarn;
+    this.onInfo = options.onInfo;
     this.requestTimeoutMs = options.requestTimeoutMs ?? HTTP_REQUEST_TIMEOUT_MS;
+    this.getConcurrency = options.getConcurrency;
+    this.isListallUnsupported = options.isListallUnsupported;
+    this.markListallUnsupported = options.markListallUnsupported;
+  }
+
+  clearListallUnsupportedCache(): void {
+    this.listallUnsupportedPaths.clear();
   }
 
   private async requestWithRetry(
@@ -228,26 +290,53 @@ export class BaiduClient {
   /**
    * Lists all files under rootPath.
    * Uses Baidu's recursive `xpan/multimedia?method=listall` endpoint first (1-2 requests total),
-   * and automatically falls back to directory-by-directory `xpan/file?method=list` BFS if unavailable.
+   * and automatically falls back to bounded-parallel `xpan/file?method=list` BFS if unavailable.
    */
   async listAll(rootPath: string): Promise<BaiduFileItem[]> {
-    const cleanPath = rootPath.length > 1 && rootPath.endsWith("/")
-      ? rootPath.slice(0, -1)
-      : rootPath || "/";
+    const cleanPath =
+      rootPath.length > 1 && rootPath.endsWith("/")
+        ? rootPath.slice(0, -1)
+        : rootPath || "/";
+    const cachePathKey = cleanPath.normalize("NFC");
 
-    const recursiveResult = await this.tryListAllRecursive(cleanPath);
-    if (recursiveResult !== null) {
-      return recursiveResult;
+    const cachedAt = this.listallUnsupportedPaths.get(cachePathKey);
+    const isMemoryUnsupported =
+      cachedAt !== undefined && Date.now() - cachedAt < LISTALL_UNSUPPORTED_TTL_MS;
+    if (cachedAt !== undefined && !isMemoryUnsupported) {
+      this.listallUnsupportedPaths.delete(cachePathKey);
     }
 
-    return this.listAllByBfs(cleanPath);
+    const isPersistedUnsupported = this.isListallUnsupported?.(cleanPath) ?? false;
+    if (isMemoryUnsupported || isPersistedUnsupported) {
+      return this.listAllByBfs(cleanPath);
+    }
+
+    const recursiveOutcome = await this.tryListAllRecursive(cleanPath);
+    if (recursiveOutcome.status === "ok") {
+      return recursiveOutcome.items;
+    }
+
+    const bfsItems = await this.listAllByBfs(cleanPath);
+
+    // Only persist & announce scope-restricted listall fallback (errno 20020) once standard
+    // directory listing succeeds on the same path, preventing invalid paths from polluting cache.
+    if (recursiveOutcome.isScopeUnsupported) {
+      const alreadyMarked = this.listallUnsupportedPaths.has(cachePathKey);
+      this.listallUnsupportedPaths.set(cachePathKey, Date.now());
+      if (!alreadyMarked) {
+        this.onInfo?.(t("engine.listallFallbackScope"));
+      }
+      try {
+        await this.markListallUnsupported?.(cleanPath);
+      } catch {
+        // Best-effort cache persistence; never fail a completed directory scan
+      }
+    }
+
+    return bfsItems;
   }
 
-  private async tryListAllRecursive(cleanPath: string): Promise<BaiduFileItem[] | null> {
-    if (this.listallUnsupportedPaths.has(cleanPath)) {
-      return null;
-    }
-
+  private async tryListAllRecursive(cleanPath: string): Promise<RecursiveListOutcome> {
     const allFiles: BaiduFileItem[] = [];
     const seenFsIds = new Set<string>();
     let cursor = 0;
@@ -267,7 +356,7 @@ export class BaiduClient {
 
       if (resp.status !== 200) {
         this.onWarn?.(t("engine.listallFallback", { errno: `HTTP ${resp.status}` }));
-        return null;
+        return { status: "fallback", isScopeUnsupported: false };
       }
 
       const data = parseJsonPreserveIds<BaiduListResponse>(resp.text);
@@ -275,12 +364,12 @@ export class BaiduClient {
       // non-zero/malformed listall response as an empty remote directory. Fall back to BFS.
       const apiErr = getApiErrorCode(data);
       if (apiErr !== null || (data.errno === undefined && !Array.isArray(data.list))) {
-        const errCode = apiErr ?? "missing_errno";
         if (apiErr === 20020) {
-          this.listallUnsupportedPaths.add(cleanPath);
+          return { status: "fallback", isScopeUnsupported: true };
         }
+        const errCode = apiErr ?? "missing_errno";
         this.onWarn?.(t("engine.listallFallback", { errno: errCode }));
-        return null;
+        return { status: "fallback", isScopeUnsupported: false };
       }
 
       if (data.list && Array.isArray(data.list)) {
@@ -299,7 +388,7 @@ export class BaiduClient {
         // Never silently truncate paginated results; fall back to BFS if cursor stops advancing.
         if (!Number.isFinite(nextCursor) || nextCursor <= currentCursor) {
           this.onWarn?.(t("engine.listallFallback", { errno: "invalid_cursor" }));
-          return null;
+          return { status: "fallback", isScopeUnsupported: false };
         }
         cursor = nextCursor;
       } else {
@@ -307,76 +396,148 @@ export class BaiduClient {
       }
     }
 
-    return allFiles;
+    return { status: "ok", items: allFiles };
   }
 
   private async listAllByBfs(cleanPath: string): Promise<BaiduFileItem[]> {
     const allFiles: BaiduFileItem[] = [];
     const seenFsIds = new Set<string>();
-    const visitedDirs = new Set<string>([cleanPath]);
+    const visitedDirs = new Set<string>([cleanPath.normalize("NFC")]);
     const dirQueue: string[] = [cleanPath];
 
-    while (dirQueue.length > 0) {
-      const currentDir = dirQueue.shift()!;
-      let start = 0;
-      let hasMore = true;
+    const rawConcurrency = this.getConcurrency?.();
+    const normalizedConcurrency =
+      typeof rawConcurrency === "number" && Number.isFinite(rawConcurrency)
+        ? Math.floor(rawConcurrency)
+        : MAX_BFS_CONCURRENCY;
+    const maxWorkers = Math.max(1, Math.min(MAX_BFS_CONCURRENCY, normalizedConcurrency));
 
-      while (hasMore) {
-        const currentStart = start;
-        const resp = await this.requestWithRetry(
-          (token) => ({
-            url: `https://pan.baidu.com/rest/2.0/xpan/file?method=list&dir=${encodeURIComponent(
-              currentDir
-            )}&order=name&desc=0&start=${currentStart}&limit=${LIST_PAGE_LIMIT}&web=web&folder=0&access_token=${encodeURIComponent(token)}`,
-            method: "GET"
-          }),
-          { expectJson: true }
-        );
+    return new Promise<BaiduFileItem[]>((resolve, reject) => {
+      let activeWorkers = 0;
+      let firstError: unknown = null;
+      let rootMissing = false;
+      let settled = false;
 
-        if (resp.status !== 200) {
-          throw new Error(t("client.listHttpError", { status: resp.status }));
-        }
+      const finishResolve = (items: BaiduFileItem[]): void => {
+        if (settled) return;
+        settled = true;
+        resolve(items);
+      };
 
-        const data = parseJsonPreserveIds<BaiduListResponse>(resp.text);
-        // Only treat -9 / 31066 ("directory not found") as an uninitialized empty vault on the
-        // very first page of the root path. Never swallow 20020, gateway error_code, or
-        // mid-traversal/mid-pagination errors, which would otherwise produce a truncated listing.
-        if ((data.errno === -9 || data.errno === 31066) && currentDir === cleanPath && currentStart === 0) {
-          return [];
-        }
+      const finishReject = (err: unknown): void => {
+        if (settled) return;
+        settled = true;
+        reject(err instanceof Error ? err : new Error(String(err)));
+      };
 
-        const apiErr = getApiErrorCode(data);
-        if (apiErr !== null || (data.errno === undefined && !Array.isArray(data.list))) {
-          throw new Error(t("client.listApiError", { errno: apiErr ?? "missing_errno" }));
-        }
+      const processDir = async (currentDir: string): Promise<void> => {
+        let start = 0;
+        let hasMore = true;
 
-        if (data.list && Array.isArray(data.list)) {
-          for (const item of data.list) {
-            if (item.isdir === 1) {
-              if (!visitedDirs.has(item.path)) {
-                visitedDirs.add(item.path);
-                dirQueue.push(item.path);
-              }
-            } else {
-              const idKey = String(item.fs_id);
-              if (!seenFsIds.has(idKey)) {
-                seenFsIds.add(idKey);
-                allFiles.push(item);
+        while (hasMore && !settled && firstError === null && !rootMissing) {
+          const currentStart = start;
+          const resp = await this.requestWithRetry(
+            (token) => ({
+              url: `https://pan.baidu.com/rest/2.0/xpan/file?method=list&dir=${encodeURIComponent(
+                currentDir
+              )}&order=name&desc=0&start=${currentStart}&limit=${LIST_PAGE_LIMIT}&web=web&folder=0&access_token=${encodeURIComponent(token)}`,
+              method: "GET"
+            }),
+            { expectJson: true }
+          );
+
+          if (settled || firstError !== null || rootMissing) {
+            return;
+          }
+
+          if (resp.status !== 200) {
+            throw new Error(t("client.listHttpError", { status: resp.status }));
+          }
+
+          const data = parseJsonPreserveIds<BaiduListResponse>(resp.text);
+          // Only treat -9 / 31066 ("directory not found") as an uninitialized empty vault on the
+          // very first page of the root path. Never swallow 20020, gateway error_code, or
+          // mid-traversal/mid-pagination errors, which would otherwise produce a truncated listing.
+          if (
+            (data.errno === -9 || data.errno === 31066) &&
+            currentDir === cleanPath &&
+            currentStart === 0
+          ) {
+            rootMissing = true;
+            return;
+          }
+
+          const apiErr = getApiErrorCode(data);
+          if (apiErr !== null || (data.errno === undefined && !Array.isArray(data.list))) {
+            throw new Error(t("client.listApiError", { errno: apiErr ?? "missing_errno" }));
+          }
+
+          if (data.list && Array.isArray(data.list)) {
+            let addedSubdir = false;
+            for (const item of data.list) {
+              if (item.isdir === 1) {
+                const dirKey = item.path.normalize("NFC");
+                if (!visitedDirs.has(dirKey)) {
+                  visitedDirs.add(dirKey);
+                  dirQueue.push(item.path);
+                  addedSubdir = true;
+                }
+              } else {
+                const idKey = String(item.fs_id);
+                if (!seenFsIds.has(idKey)) {
+                  seenFsIds.add(idKey);
+                  allFiles.push(item);
+                }
               }
             }
-          }
-          if (data.list.length < LIST_PAGE_LIMIT) {
-            hasMore = false;
+            if (addedSubdir) {
+              schedule();
+            }
+            if (data.list.length < LIST_PAGE_LIMIT) {
+              hasMore = false;
+            } else {
+              start += LIST_PAGE_LIMIT;
+            }
           } else {
-            start += LIST_PAGE_LIMIT;
+            hasMore = false;
           }
-        } else {
-          hasMore = false;
         }
-      }
-    }
+      };
 
-    return allFiles;
+      const schedule = (): void => {
+        if (settled) return;
+        if (firstError !== null) {
+          finishReject(firstError);
+          return;
+        }
+        if (rootMissing) {
+          finishResolve([]);
+          return;
+        }
+
+        while (activeWorkers < maxWorkers && dirQueue.length > 0 && !settled) {
+          const currentDir = dirQueue.shift()!;
+          activeWorkers++;
+          void processDir(currentDir)
+            .catch((err: unknown) => {
+              if (firstError === null) {
+                firstError = err;
+              }
+              finishReject(firstError);
+            })
+            .finally(() => {
+              activeWorkers--;
+              schedule();
+            });
+        }
+
+        if (!settled && activeWorkers === 0 && dirQueue.length === 0) {
+          finishResolve(allFiles);
+        }
+      };
+
+      schedule();
+    });
   }
 
   /**

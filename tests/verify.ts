@@ -34,7 +34,13 @@ import {
   isEncrypted
 } from "../src/crypto/e2ee";
 import { BaiduOAuthManager } from "../src/baidu/oauth";
-import { BaiduClient } from "../src/baidu/client";
+import {
+  BaiduClient,
+  LISTALL_UNSUPPORTED_TTL_MS,
+  MAX_BFS_CONCURRENCY,
+  buildListallCacheKey,
+  pruneListallUnsupportedCache
+} from "../src/baidu/client";
 import { BaiduUploader } from "../src/baidu/uploader";
 import { BaiduDownloader } from "../src/baidu/downloader";
 import {
@@ -3223,6 +3229,297 @@ async function testStaleDeviceDeletionDefenseSuite() {
   console.log("   All 3-layer stale-device deletion defense tests passed!");
 }
 
+async function testListallPersistenceAndParallelBfsSuite() {
+  console.log("-> Testing persisted listall 20020 capability cache, info-only logging, invalidation, & bounded-parallel BFS...");
+
+  const makeSettings = (overrides: Partial<BaiduSyncSettings> = {}): BaiduSyncSettings => ({
+    ...DEFAULT_SETTINGS,
+    appKey: "app-key-1",
+    appSecret: "app-secret-1",
+    accessToken: "VALID_TOK",
+    refreshToken: "REF",
+    tokenExpiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000,
+    listallUnsupportedCache: {},
+    ...overrides
+  });
+
+  // 1. First 20020 logs info once (never warn), persists across client restarts, and silences future calls
+  {
+    let settings = makeSettings();
+    let listallCalls = 0;
+    let bfsCalls = 0;
+    const warns: string[] = [];
+    const infos: string[] = [];
+
+    const mockHttp: HttpRequestFn = async (param) => {
+      if (param.url.includes("method=listall")) {
+        listallCalls++;
+        if (param.url.includes(encodeURIComponent("/apps/supported_app"))) {
+          return makeJsonResponse({
+            errno: 0,
+            has_more: 0,
+            list: [
+              {
+                fs_id: "2001",
+                path: "/apps/supported_app/ok.md",
+                server_filename: "ok.md",
+                size: 10,
+                isdir: 0,
+                server_mtime: 1700000000,
+                server_ctime: 1700000000,
+                md5: "okmd5"
+              }
+            ]
+          });
+        }
+        return makeJsonResponse({ errno: 20020, show_msg: "该路径不在允许的访问范围内" });
+      }
+      if (param.url.includes("method=list&")) {
+        bfsCalls++;
+        return makeJsonResponse({
+          errno: 0,
+          list: [
+            {
+              fs_id: "1001",
+              path: "/apps/obsidian_vault/note.md",
+              server_filename: "note.md",
+              size: 42,
+              isdir: 0,
+              server_mtime: 1700000000,
+              server_ctime: 1700000000,
+              md5: "m1"
+            }
+          ]
+        });
+      }
+      if (param.url.includes("openapi.baidu.com/oauth/2.0/token")) {
+        return makeJsonResponse({
+          access_token: "FRESH_TOK",
+          refresh_token: "FRESH_REF",
+          expires_in: 2592000
+        });
+      }
+      throw new Error(`Unexpected URL: ${param.url}`);
+    };
+
+    const makeClient = () => {
+      const oauth = new BaiduOAuthManager(() => settings, async (s) => { settings = s; }, mockHttp);
+      const client = new BaiduClient(oauth, mockHttp, {
+        delayFn: zeroDelay,
+        onWarn: (msg) => warns.push(msg),
+        onInfo: (msg) => infos.push(msg),
+        getConcurrency: () => settings.concurrency,
+        isListallUnsupported: (cleanPath) => {
+          const key = buildListallCacheKey(settings.appKey, cleanPath);
+          const ts = settings.listallUnsupportedCache[key];
+          return typeof ts === "number" && Number.isFinite(ts) && Date.now() - ts < LISTALL_UNSUPPORTED_TTL_MS;
+        },
+        markListallUnsupported: async (cleanPath) => {
+          const now = Date.now();
+          const key = buildListallCacheKey(settings.appKey, cleanPath);
+          settings.listallUnsupportedCache = pruneListallUnsupportedCache(
+            { ...settings.listallUnsupportedCache, [key]: now },
+            now
+          );
+        }
+      });
+      return { oauth, client };
+    };
+
+    // Session 1: first sync detects 20020, falls back to BFS, logs 1 info (0 warns), persists cache
+    const session1 = makeClient();
+    const items1 = await session1.client.listAll("/apps/obsidian_vault");
+    assert.strictEqual(items1.length, 1);
+    assert.strictEqual(listallCalls, 1);
+    assert.strictEqual(bfsCalls, 1);
+    assert.strictEqual(warns.length, 0, "errno 20020 scope fallback must NOT emit warn");
+    assert.strictEqual(infos.length, 1, "errno 20020 scope fallback must emit exactly one info log");
+    const persistedKey = buildListallCacheKey("app-key-1", "/apps/obsidian_vault");
+    assert.ok(typeof settings.listallUnsupportedCache[persistedKey] === "number", "Cache entry must be persisted");
+
+    // Session 2 (simulated Obsidian restart with brand-new BaiduClient): skips listall silently!
+    const session2 = makeClient();
+    const items2 = await session2.client.listAll("/apps/obsidian_vault/");
+    assert.strictEqual(items2.length, 1);
+    assert.strictEqual(listallCalls, 1, "Restarted client must reuse persisted 20020 cache without re-probing listall");
+    assert.strictEqual(bfsCalls, 2);
+    assert.strictEqual(warns.length, 0);
+    assert.strictEqual(infos.length, 1, "Restarted client must remain completely silent on cached 20020 fallback");
+
+    // Switching to another remoteBasePath probes listall cleanly and succeeds without BFS
+    const itemsSupported = await session2.client.listAll("/apps/supported_app");
+    assert.strictEqual(itemsSupported.length, 1);
+    assert.strictEqual(listallCalls, 2);
+    assert.strictEqual(bfsCalls, 2);
+
+    // Changing appKey misses cache and re-probes listall
+    settings.appKey = "app-key-2";
+    const session3 = makeClient();
+    await session3.client.listAll("/apps/obsidian_vault");
+    assert.strictEqual(listallCalls, 3, "New appKey must re-probe listall");
+    assert.strictEqual(infos.length, 2);
+
+    // Expiring cache TTL causes automatic re-probe
+    const key2 = buildListallCacheKey("app-key-2", "/apps/obsidian_vault");
+    settings.listallUnsupportedCache[key2] = Date.now() - LISTALL_UNSUPPORTED_TTL_MS - 1000;
+    const session4 = makeClient();
+    await session4.client.listAll("/apps/obsidian_vault");
+    assert.strictEqual(listallCalls, 4, "Expired cache entry must re-probe listall");
+
+    // OAuth re-authorization wipes persisted listallUnsupportedCache
+    assert.ok(Object.keys(settings.listallUnsupportedCache).length > 0);
+    await session4.oauth.exchangeCodeForToken("NEW_AUTH_CODE");
+    assert.deepStrictEqual(
+      settings.listallUnsupportedCache,
+      {},
+      "OAuth re-authorization must clear persisted listall capability cache"
+    );
+  }
+
+  // 2. When BOTH listall and BFS return 20020 (truly forbidden path), do NOT pollute cache or log info
+  {
+    let settings = makeSettings();
+    let markCalls = 0;
+    const infos: string[] = [];
+    const warns: string[] = [];
+    const mockHttp: HttpRequestFn = async () => makeJsonResponse({ errno: 20020, show_msg: "denied" });
+    const oauth = new BaiduOAuthManager(() => settings, async (s) => { settings = s; }, mockHttp);
+    const client = new BaiduClient(oauth, mockHttp, {
+      delayFn: zeroDelay,
+      onInfo: (m) => infos.push(m),
+      onWarn: (m) => warns.push(m),
+      markListallUnsupported: () => { markCalls++; }
+    });
+    await assert.rejects(() => client.listAll("/apps/forbidden"), /20020/);
+    assert.strictEqual(markCalls, 0, "Failed BFS must not persist listall fallback cache");
+    assert.strictEqual(infos.length, 0, "Failed BFS must not emit misleading info fallback log");
+    assert.strictEqual(warns.length, 0);
+  }
+
+  // 3. Non-20020 transient listall failure keeps warn log and is NOT persisted
+  {
+    let settings = makeSettings();
+    let listallCalls = 0;
+    let markCalls = 0;
+    const warns: string[] = [];
+    const infos: string[] = [];
+    const mockHttp: HttpRequestFn = async (param) => {
+      if (param.url.includes("method=listall")) {
+        listallCalls++;
+        if (listallCalls === 1) {
+          return makeJsonResponse({ errno: 2 });
+        }
+        return makeJsonResponse({ errno: 0, has_more: 0, list: [] });
+      }
+      return makeJsonResponse({ errno: 0, list: [] });
+    };
+    const oauth = new BaiduOAuthManager(() => settings, async (s) => { settings = s; }, mockHttp);
+    const client = new BaiduClient(oauth, mockHttp, {
+      delayFn: zeroDelay,
+      onWarn: (m) => warns.push(m),
+      onInfo: (m) => infos.push(m),
+      markListallUnsupported: () => { markCalls++; }
+    });
+    await client.listAll("/apps/transient");
+    assert.strictEqual(warns.length, 1, "Non-20020 listall fallback must still emit warn");
+    assert.strictEqual(infos.length, 0);
+    assert.strictEqual(markCalls, 0, "Non-20020 transient failure must not be persisted");
+    await client.listAll("/apps/transient");
+    assert.strictEqual(listallCalls, 2, "Next call must retry listall after transient failure");
+  }
+
+  // 4. Cache pruning drops expired entries and caps size to maxEntries
+  {
+    const now = 10_000_000_000;
+    const raw: Record<string, number> = {
+      expired: now - LISTALL_UNSUPPORTED_TTL_MS - 1,
+      invalid: -5
+    };
+    for (let i = 0; i < 25; i++) {
+      raw[`k::/apps/v${i}`] = now - (25 - i) * 1000;
+    }
+    const pruned = pruneListallUnsupportedCache(raw, now, 20);
+    assert.strictEqual(Object.keys(pruned).length, 20, "Pruned cache must cap at maxEntries");
+    assert.strictEqual("expired" in pruned, false);
+    assert.strictEqual("invalid" in pruned, false);
+    assert.strictEqual("k::/apps/v24" in pruned, true, "Newest entries must be retained");
+    assert.strictEqual("k::/apps/v0" in pruned, false, "Oldest entries beyond cap must be evicted");
+  }
+
+  // 5. Bounded-parallel BFS respects MAX_BFS_CONCURRENCY (<= 3), concurrency=1 serial mode, & fail-fast
+  {
+    let settings = makeSettings({ concurrency: 5 });
+    const tree: Record<string, Array<{ fs_id: string; path: string; server_filename: string; size: number; isdir: 0 | 1; server_mtime: number; server_ctime: number }>> = {
+      "/apps/tree": [
+        { fs_id: "d1", path: "/apps/tree/d1", server_filename: "d1", size: 0, isdir: 1, server_mtime: 1, server_ctime: 1 },
+        { fs_id: "d2", path: "/apps/tree/d2", server_filename: "d2", size: 0, isdir: 1, server_mtime: 1, server_ctime: 1 },
+        { fs_id: "d3", path: "/apps/tree/d3", server_filename: "d3", size: 0, isdir: 1, server_mtime: 1, server_ctime: 1 },
+        { fs_id: "d4", path: "/apps/tree/d4", server_filename: "d4", size: 0, isdir: 1, server_mtime: 1, server_ctime: 1 },
+        { fs_id: "d5", path: "/apps/tree/d5", server_filename: "d5", size: 0, isdir: 1, server_mtime: 1, server_ctime: 1 },
+        { fs_id: "f0", path: "/apps/tree/root.md", server_filename: "root.md", size: 1, isdir: 0, server_mtime: 1, server_ctime: 1 }
+      ],
+      "/apps/tree/d1": [
+        { fs_id: "d1a", path: "/apps/tree/d1/sub", server_filename: "sub", size: 0, isdir: 1, server_mtime: 1, server_ctime: 1 },
+        { fs_id: "f1", path: "/apps/tree/d1/a.md", server_filename: "a.md", size: 1, isdir: 0, server_mtime: 1, server_ctime: 1 }
+      ],
+      "/apps/tree/d1/sub": [
+        { fs_id: "f1a", path: "/apps/tree/d1/sub/deep.md", server_filename: "deep.md", size: 1, isdir: 0, server_mtime: 1, server_ctime: 1 }
+      ],
+      "/apps/tree/d2": [{ fs_id: "f2", path: "/apps/tree/d2/b.md", server_filename: "b.md", size: 1, isdir: 0, server_mtime: 1, server_ctime: 1 }],
+      "/apps/tree/d3": [{ fs_id: "f3", path: "/apps/tree/d3/c.md", server_filename: "c.md", size: 1, isdir: 0, server_mtime: 1, server_ctime: 1 }],
+      "/apps/tree/d4": [{ fs_id: "f4", path: "/apps/tree/d4/d.md", server_filename: "d.md", size: 1, isdir: 0, server_mtime: 1, server_ctime: 1 }],
+      "/apps/tree/d5": [{ fs_id: "f5", path: "/apps/tree/d5/e.md", server_filename: "e.md", size: 1, isdir: 0, server_mtime: 1, server_ctime: 1 }]
+    };
+
+    let inFlight = 0;
+    let peakInFlight = 0;
+    let failSubdir = false;
+    const mockHttp: HttpRequestFn = async (param) => {
+      if (param.url.includes("method=listall")) {
+        return makeJsonResponse({ errno: 20020 });
+      }
+      const match = param.url.match(/dir=([^&]+)/);
+      const dir = match ? decodeURIComponent(match[1]) : "";
+      inFlight++;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 10));
+      inFlight--;
+      if (failSubdir && dir === "/apps/tree/d3") {
+        return makeJsonResponse({ errno: -9 });
+      }
+      return makeJsonResponse({ errno: 0, list: tree[dir] ?? [] });
+    };
+
+    const oauth = new BaiduOAuthManager(() => settings, async (s) => { settings = s; }, mockHttp);
+    const parallelClient = new BaiduClient(oauth, mockHttp, {
+      delayFn: zeroDelay,
+      getConcurrency: () => settings.concurrency
+    });
+    const allItems = await parallelClient.listAll("/apps/tree");
+    assert.strictEqual(allItems.length, 7, "Parallel BFS must discover every nested file");
+    assert.ok(peakInFlight >= 2, `Expected true parallel BFS, got peak=${peakInFlight}`);
+    assert.ok(
+      peakInFlight <= MAX_BFS_CONCURRENCY,
+      `BFS concurrency must be capped at ${MAX_BFS_CONCURRENCY}, got peak=${peakInFlight}`
+    );
+
+    // Concurrency = 1 must execute strictly serially
+    inFlight = 0;
+    peakInFlight = 0;
+    settings.concurrency = 1;
+    const serialItems = await parallelClient.listAll("/apps/tree");
+    assert.strictEqual(serialItems.length, 7);
+    assert.strictEqual(peakInFlight, 1, "concurrency=1 must scan strictly 1 directory at a time");
+
+    // Fail-fast on mid-BFS subdir error
+    settings.concurrency = 3;
+    failSubdir = true;
+    await assert.rejects(() => parallelClient.listAll("/apps/tree"), /-9/, "Parallel BFS must reject on mid-traversal subdir error");
+  }
+
+  console.log("   All listall persistence & bounded-parallel BFS tests passed!");
+}
+
 async function runAll() {
   testMD5();
   testI18n();
@@ -3237,6 +3534,7 @@ async function runAll() {
   await testDataLossProtectionSuite();
   await testDeepAuditProtectionsSuite();
   await testStaleDeviceDeletionDefenseSuite();
+  await testListallPersistenceAndParallelBfsSuite();
   console.log("🎉 All unit & integration tests passed successfully!");
 }
 

@@ -52,7 +52,11 @@ export class BaiduSyncSettingTab extends PluginSettingTab {
           .setPlaceholder(t("settings.appKey.placeholder"))
           .setValue(this.plugin.settings.appKey)
           .onChange(async (value) => {
-            this.plugin.settings.appKey = value.trim();
+            const trimmed = value.trim();
+            if (trimmed !== this.plugin.settings.appKey) {
+              this.plugin.settings.appKey = trimmed;
+              this.plugin.client.clearListallUnsupportedCache();
+            }
             await this.plugin.saveSettings();
           })
       );
@@ -115,6 +119,7 @@ export class BaiduSyncSettingTab extends PluginSettingTab {
               btn.setDisabled(true);
               btn.setButtonText(t("settings.authCode.exchangingBtn"));
               await this.plugin.oauth.exchangeCodeForToken(authCodeInput);
+              this.plugin.client.clearListallUnsupportedCache();
               new Notice(t("settings.authCode.successNotice"));
               this.renderSettings();
             } catch (err: unknown) {

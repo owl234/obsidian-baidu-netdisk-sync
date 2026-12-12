@@ -2,7 +2,12 @@ import { Plugin, Notice, Platform, TAbstractFile, TFile, moment, requestUrl } fr
 import { BaiduSyncSettings, DEFAULT_SETTINGS } from "./settings/settings";
 import { BaiduSyncSettingTab } from "./settings/settingsTab";
 import { BaiduOAuthManager } from "./baidu/oauth";
-import { BaiduClient } from "./baidu/client";
+import {
+  BaiduClient,
+  LISTALL_UNSUPPORTED_TTL_MS,
+  buildListallCacheKey,
+  pruneListallUnsupportedCache
+} from "./baidu/client";
 import { HttpRequestFn, HttpRequestParam, HttpResponse } from "./baidu/types";
 import { ManifestManager } from "./sync/manifest";
 import { TombstoneManager, generateDeviceId, isValidDeviceId } from "./sync/tombstone";
@@ -120,8 +125,30 @@ export default class BaiduSyncPlugin extends Plugin {
     };
 
     let warnSink: ((msg: string) => void) | undefined;
+    let infoSink: ((msg: string) => void) | undefined;
     this.client = new BaiduClient(this.oauth, obsidianHttpRequest, {
-      onWarn: (msg) => warnSink?.(msg)
+      onWarn: (msg) => warnSink?.(msg),
+      onInfo: (msg) => infoSink?.(msg),
+      getConcurrency: () => this.settings.concurrency,
+      isListallUnsupported: (cleanPath: string) => {
+        const cache = this.settings.listallUnsupportedCache;
+        if (!cache) return false;
+        const key = buildListallCacheKey(this.settings.appKey, cleanPath);
+        const ts = cache[key];
+        return typeof ts === "number" && Number.isFinite(ts) && Date.now() - ts < LISTALL_UNSUPPORTED_TTL_MS;
+      },
+      markListallUnsupported: async (cleanPath: string) => {
+        const now = Date.now();
+        const key = buildListallCacheKey(this.settings.appKey, cleanPath);
+        this.settings.listallUnsupportedCache = pruneListallUnsupportedCache(
+          {
+            ...(this.settings.listallUnsupportedCache ?? {}),
+            [key]: now
+          },
+          now
+        );
+        await this.saveData(this.settings);
+      }
     });
 
     this.engine = new SyncEngine(
@@ -137,6 +164,7 @@ export default class BaiduSyncPlugin extends Plugin {
       { tombstones: this.tombstoneMgr }
     );
     warnSink = (msg) => this.engine.addLog("warn", msg);
+    infoSink = (msg) => this.engine.addLog("info", msg);
 
     // Setup Status Bar (Desktop)
     const statusBarItem = this.addStatusBarItem();
@@ -280,7 +308,8 @@ export default class BaiduSyncPlugin extends Plugin {
     const loaded = (await this.loadData()) as Partial<BaiduSyncSettings> | null;
     this.settings = {
       ...DEFAULT_SETTINGS,
-      ...(loaded ?? {})
+      ...(loaded ?? {}),
+      listallUnsupportedCache: pruneListallUnsupportedCache(loaded?.listallUnsupportedCache)
     };
   }
 
