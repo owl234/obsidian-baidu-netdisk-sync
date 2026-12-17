@@ -230,6 +230,18 @@ export class BaiduSyncSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
+      .setName(t("settings.cleanEmptyFolders.name"))
+      .setDesc(t("settings.cleanEmptyFolders.desc"))
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.cleanEmptyFolders !== false)
+          .onChange(async (val) => {
+            this.plugin.settings.cleanEmptyFolders = val;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
       .setName(t("settings.ignoredPatterns.name"))
       .setDesc(t("settings.ignoredPatterns.desc"))
       .addTextArea((area) => {

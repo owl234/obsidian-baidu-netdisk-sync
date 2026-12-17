@@ -21,6 +21,7 @@ export interface BaiduSyncSettings {
   syncObsidianConfig: boolean;
   syncPlugins: boolean;
   syncThemes: boolean;
+  cleanEmptyFolders: boolean;
   ignoredPatterns: string; // Newline separated global patterns (included in device pairing)
   localIgnoredPatterns: string; // Newline separated device-only patterns (never exported/overwritten)
 
@@ -61,6 +62,7 @@ export const DEFAULT_SETTINGS: BaiduSyncSettings = {
   syncObsidianConfig: true,
   syncPlugins: true,
   syncThemes: true,
+  cleanEmptyFolders: true,
   ignoredPatterns: [
     "**/.git/**",
     "**/.DS_Store",

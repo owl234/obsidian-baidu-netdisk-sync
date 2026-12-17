@@ -403,10 +403,10 @@ const remoteResidual = [];
 if (plugin.settings.accessToken) {
   const curBase = (plugin.settings.remoteBasePath || "").trim().replace(/\\/+$/, "");
   if (curBase === allowedBase || curBase.startsWith(allowedBase + "/")) {
-    const items = await plugin.client.listAll(allowedBase);
+    const entries = await plugin.client.listAllEntries(allowedBase);
     const runDirs = new Set();
     const prefix = allowedBase + "/";
-    for (const it of items) {
+    for (const it of [...entries.files, ...entries.dirs]) {
       if (!it.path || !it.path.startsWith(prefix)) continue;
       const rel = it.path.slice(prefix.length);
       const top = rel.split("/")[0];
@@ -417,9 +417,9 @@ if (plugin.settings.accessToken) {
     if (runDirs.size > 0) {
       await plugin.client.deleteFiles(Array.from(runDirs));
     }
-    // Re-verify remote zero residual for run-*
-    const after = await plugin.client.listAll(allowedBase);
-    for (const it of after) {
+    // Re-verify remote zero residual for run-* (both files and dirs)
+    const after = await plugin.client.listAllEntries(allowedBase);
+    for (const it of [...after.files, ...after.dirs]) {
       if (!it.path || !it.path.startsWith(prefix)) continue;
       const top = it.path.slice(prefix.length).split("/")[0];
       if (top.startsWith("run-")) remoteResidual.push(it.path);
@@ -437,9 +437,10 @@ const rootList = await app.vault.adapter.list("");
 for (const f of rootList.files) {
   if (f.startsWith("e2e-")) await removeLocalPath(f);
 }
-for (const d of ["e2e-dir", "attachments"]) {
-  await removeLocalPath(d);
+for (const d of rootList.folders) {
+  if (d.startsWith("e2e-")) await removeLocalPath(d);
 }
+await removeLocalPath("attachments");
 await removeLocalPath(configDir + "/snippets/e2e-snippet.css");
 if (await app.vault.adapter.exists(configDir + "/snippets")) {
   const sList = await app.vault.adapter.list(configDir + "/snippets");
@@ -474,7 +475,7 @@ await removeLocalPath(pluginDir + "/tombstone_cache.json.bak");
 const rootAfter = await app.vault.adapter.list("");
 const localResidual = [
   ...rootAfter.files.filter((f) => f.startsWith("e2e-")),
-  ...rootAfter.folders.filter((d) => d === "e2e-dir" || d === "attachments")
+  ...rootAfter.folders.filter((d) => d.startsWith("e2e-") || d === "attachments")
 ];
 
 return { localResidual, remoteResidual };
@@ -784,6 +785,7 @@ Object.assign(plugin.settings, {
   syncObsidianConfig: false,
   syncPlugins: false,
   syncThemes: false,
+  cleanEmptyFolders: true,
   maxFileSizeMB: 100,
   concurrency: 3
 });
@@ -791,7 +793,16 @@ await plugin.saveSettings();
 plugin.resetInterval();
 
 // Clean any stale local e2e artifacts & reset baseline
-for (const p of ["e2e-note.md", "e2e-dir", "e2e-bin.png", "e2e-chunked-4mb.bin", "e2e-remote-new.md"]) {
+for (const p of [
+  "e2e-note.md",
+  "e2e-dir",
+  "e2e-move-src",
+  "e2e-move-dst",
+  "e2e-user-empty",
+  "e2e-bin.png",
+  "e2e-chunked-4mb.bin",
+  "e2e-remote-new.md"
+]) {
   await removeLocalPath(p);
 }
 await plugin.engine.resetLocalBaseline();
@@ -857,6 +868,12 @@ const inTrash =
   (await app.vault.adapter.exists(".trash/e2e-dir/nested-renamed.md")) ||
   (await app.vault.adapter.exists(".trash/nested-renamed.md"));
 assertTrue(inTrash, "Remote-deleted local file must be moved to .trash (Dual Trash)");
+assertTrue(!(await app.vault.adapter.exists("e2e-dir")), "Emptied local folder e2e-dir must be cleaned after DELETE_LOCAL");
+const entriesAfterR3 = await plugin.client.listAllEntries(runBase);
+assertTrue(
+  !entriesAfterR3.dirs.some((d) => d.path === runBase + "/e2e-dir"),
+  "Orphaned empty remote folder e2e-dir must also be cleaned on Baidu Netdisk"
+);
 
 // 4. Delete local binary & >4MB file + manifest entries -> re-download & verify SHA-256 byte-for-byte
 await removeLocalPath("e2e-bin.png");
@@ -881,8 +898,37 @@ assertTrue(
   "Expected 0 uploads & 0 downloads on manifestless MD5 dedup, got " + JSON.stringify(r5.stats)
 );
 
+// 6. Issue #3: Nested move + delete empty folder cleanup on real Baidu Netdisk, orphan cleanup & local empty dir preservation
+await writeLocalText("e2e-move-src/sub/deep.md", "Moved note " + runTag);
+await app.vault.adapter.mkdir("e2e-user-empty");
+const r6a = await plugin.engine.startSync(false);
+assertTrue(r6a.success, "Seed move-src sync failed: " + JSON.stringify(r6a));
+const entries6a = await plugin.client.listAllEntries(runBase);
+assertTrue(entries6a.dirs.some((d) => d.path === runBase + "/e2e-move-src/sub"), "Expected e2e-move-src/sub on Baidu before move");
+
+// Move file to e2e-move-dst and delete e2e-move-src locally -> sync
+await writeLocalText("e2e-move-dst/deep.md", "Moved note " + runTag);
+await removeLocalPath("e2e-move-src");
+const r6b = await plugin.engine.startSync(false);
+assertTrue(r6b.success, "Move+delete empty folder sync failed: " + JSON.stringify(r6b));
+assertTrue(r6b.stats.deleted === 1, "Empty remote folder cleanup must not inflate file stats.deleted (got " + r6b.stats.deleted + ")");
+const entries6b = await plugin.client.listAllEntries(runBase);
+assertTrue(entries6b.files.some((f) => f.path === runBase + "/e2e-move-dst/deep.md"), "Moved file missing on Baidu");
+assertTrue(!entries6b.dirs.some((d) => d.path === runBase + "/e2e-move-src/sub"), "Nested empty remote folder e2e-move-src/sub still exists on Baidu!");
+assertTrue(!entries6b.dirs.some((d) => d.path === runBase + "/e2e-move-src"), "Empty remote folder e2e-move-src still exists on Baidu!");
+assertTrue(await app.vault.adapter.exists("e2e-user-empty"), "User-created local empty folder e2e-user-empty must NEVER be deleted!");
+
+// Create remote orphan nested empty dirs and verify cleanup when plans.length === 0
+await plugin.client.createDirectory(runBase + "/e2e-remote-orphan");
+await plugin.client.createDirectory(runBase + "/e2e-remote-orphan/child");
+const r6c = await plugin.engine.startSync(false);
+assertTrue(r6c.success, "Zero-plan orphan empty folder cleanup sync failed: " + JSON.stringify(r6c));
+const entries6c = await plugin.client.listAllEntries(runBase);
+assertTrue(!entries6c.dirs.some((d) => d.path === runBase + "/e2e-remote-orphan/child"), "Orphan child empty remote folder was not cleaned");
+assertTrue(!entries6c.dirs.some((d) => d.path === runBase + "/e2e-remote-orphan"), "Orphan parent empty remote folder was not cleaned");
+
 return {
-  summary: "upload/modify/rename/remote-pull/dual-trash/>4.25MB-chunked-SHA256/manifestless-MD5-dedup all verified",
+  summary: "upload/modify/rename/remote-pull/dual-trash/empty-folder-cleanup/>4.25MB-chunked-SHA256/manifestless-MD5-dedup all verified",
   initialUploaded: r1.stats.uploaded,
   chunkBytes: chunkSizeBytes
 };
@@ -1696,7 +1742,9 @@ if (!keep) {
   for (const f of rootList.files) {
     if (f.startsWith("e2e-")) await removeLocalPath(f);
   }
-  await removeLocalPath("e2e-dir");
+  for (const d of rootList.folders) {
+    if (d.startsWith("e2e-")) await removeLocalPath(d);
+  }
   if (!hadAttachmentsDir) {
     await removeLocalPath("attachments");
   } else {
@@ -1753,12 +1801,12 @@ if (!keep) {
   const rootAfter = await app.vault.adapter.list("");
   localResidual = [
     ...rootAfter.files.filter((f) => f.startsWith("e2e-")),
-    ...rootAfter.folders.filter((d) => d === "e2e-dir" || (!hadAttachmentsDir && d === "attachments"))
+    ...rootAfter.folders.filter((d) => d.startsWith("e2e-") || (!hadAttachmentsDir && d === "attachments"))
   ];
   for (const dir of [runBase, altBase]) {
     try {
-      const rem = await plugin.client.listAll(dir);
-      for (const item of rem) remoteResidual.push(item.path);
+      const rem = await plugin.client.listAllEntries(dir);
+      for (const item of [...rem.files, ...rem.dirs]) remoteResidual.push(item.path);
     } catch {
       // directory not found -> cleanly deleted
     }

@@ -13,6 +13,7 @@ export interface SharedSyncConfig {
   syncObsidianConfig: boolean;
   syncPlugins: boolean;
   syncThemes: boolean;
+  cleanEmptyFolders?: boolean;
   ignoredPatterns: string;
   concurrency: number;
   maxFileSizeMB?: number;
@@ -78,6 +79,7 @@ export async function exportEncryptedConfig(
     syncObsidianConfig: settings.syncObsidianConfig,
     syncPlugins: settings.syncPlugins,
     syncThemes: settings.syncThemes,
+    cleanEmptyFolders: settings.cleanEmptyFolders,
     ignoredPatterns: settings.ignoredPatterns,
     concurrency: settings.concurrency,
     maxFileSizeMB: settings.maxFileSizeMB,

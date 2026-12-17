@@ -112,6 +112,27 @@ export default class BaiduSyncPlugin extends Plugin {
         : undefined,
       list: (dir: string) => this.app.vault.adapter.list(dir),
       mkdir: (path: string) => this.app.vault.adapter.mkdir(path),
+      rmdir: async (path: string) => {
+        try {
+          await this.app.vault.adapter.rmdir(path, false);
+        } catch (err: unknown) {
+          // Obsidian Desktop's FileSystemAdapter.rmdir(path, false) delegates to Node's
+          // fs.promises.rm(p, { recursive: false }), which always throws ERR_FS_EISDIR on dirs.
+          const msg = err instanceof Error ? err.message : String(err);
+          const errCode =
+            typeof err === "object" && err !== null && "code" in err
+              ? String((err as { code?: unknown }).code)
+              : "";
+          if (!msg.includes("EISDIR") && errCode !== "EISDIR" && errCode !== "ERR_FS_EISDIR") {
+            throw err;
+          }
+          const listing = await this.app.vault.adapter.list(path);
+          if (listing.files.length > 0 || listing.folders.length > 0) {
+            throw new Error(`Directory is not empty: ${path}`);
+          }
+          await this.app.vault.adapter.rmdir(path, true);
+        }
+      },
       readBinary: (path: string) => this.app.vault.adapter.readBinary(path),
       writeBinary: (path: string, data: ArrayBuffer) => this.app.vault.adapter.writeBinary(path, data),
       trashFile: async (path: string) => {
@@ -371,7 +392,8 @@ export default class BaiduSyncPlugin extends Plugin {
       ) {
         return;
       }
-      if (this.engine.shouldIgnore(file.path)) return;
+      const isDir = !(file instanceof TFile);
+      if (this.engine.shouldIgnore(file.path, isDir)) return;
       if (this.engine.wasRecentlyWrittenBySync(file.path)) return;
 
       if (this.engine.isSyncing()) {

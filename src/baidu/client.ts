@@ -83,8 +83,15 @@ export interface BaiduClientOptions {
   markListallUnsupported?: (cleanPath: string) => void | Promise<void>;
 }
 
+export interface BaiduListAllResult {
+  files: BaiduFileItem[];
+  dirs: BaiduFileItem[];
+}
+
+export type RemoteDirEmptyStatus = "empty" | "non-empty" | "missing";
+
 type RecursiveListOutcome =
-  | { status: "ok"; items: BaiduFileItem[] }
+  | { status: "ok"; files: BaiduFileItem[]; dirs: BaiduFileItem[] }
   | { status: "fallback"; isScopeUnsupported: boolean };
 
 class RetryableRequestError extends Error {
@@ -288,11 +295,19 @@ export class BaiduClient {
   }
 
   /**
-   * Lists all files under rootPath.
+   * Lists all files under rootPath (files only; preserves backward compatibility).
+   */
+  async listAll(rootPath: string): Promise<BaiduFileItem[]> {
+    const { files } = await this.listAllEntries(rootPath);
+    return files;
+  }
+
+  /**
+   * Lists all files AND subdirectories under rootPath in a single traversal.
    * Uses Baidu's recursive `xpan/multimedia?method=listall` endpoint first (1-2 requests total),
    * and automatically falls back to bounded-parallel `xpan/file?method=list` BFS if unavailable.
    */
-  async listAll(rootPath: string): Promise<BaiduFileItem[]> {
+  async listAllEntries(rootPath: string): Promise<BaiduListAllResult> {
     const cleanPath =
       rootPath.length > 1 && rootPath.endsWith("/")
         ? rootPath.slice(0, -1)
@@ -313,10 +328,10 @@ export class BaiduClient {
 
     const recursiveOutcome = await this.tryListAllRecursive(cleanPath);
     if (recursiveOutcome.status === "ok") {
-      return recursiveOutcome.items;
+      return { files: recursiveOutcome.files, dirs: recursiveOutcome.dirs };
     }
 
-    const bfsItems = await this.listAllByBfs(cleanPath);
+    const bfsResult = await this.listAllByBfs(cleanPath);
 
     // Only persist & announce scope-restricted listall fallback (errno 20020) once standard
     // directory listing succeeds on the same path, preventing invalid paths from polluting cache.
@@ -333,12 +348,14 @@ export class BaiduClient {
       }
     }
 
-    return bfsItems;
+    return bfsResult;
   }
 
   private async tryListAllRecursive(cleanPath: string): Promise<RecursiveListOutcome> {
     const allFiles: BaiduFileItem[] = [];
+    const allDirs: BaiduFileItem[] = [];
     const seenFsIds = new Set<string>();
+    const seenDirKeys = new Set<string>([cleanPath.normalize("NFC")]);
     let cursor = 0;
     let hasMore = true;
 
@@ -374,7 +391,14 @@ export class BaiduClient {
 
       if (data.list && Array.isArray(data.list)) {
         for (const item of data.list) {
-          if (item.isdir === 1) continue;
+          if (item.isdir === 1) {
+            const dirKey = item.path.replace(/\/+$/, "").normalize("NFC");
+            if (dirKey && !seenDirKeys.has(dirKey)) {
+              seenDirKeys.add(dirKey);
+              allDirs.push(item);
+            }
+            continue;
+          }
           const idKey = String(item.fs_id);
           if (!seenFsIds.has(idKey)) {
             seenFsIds.add(idKey);
@@ -396,11 +420,12 @@ export class BaiduClient {
       }
     }
 
-    return { status: "ok", items: allFiles };
+    return { status: "ok", files: allFiles, dirs: allDirs };
   }
 
-  private async listAllByBfs(cleanPath: string): Promise<BaiduFileItem[]> {
+  private async listAllByBfs(cleanPath: string): Promise<BaiduListAllResult> {
     const allFiles: BaiduFileItem[] = [];
+    const allDirs: BaiduFileItem[] = [];
     const seenFsIds = new Set<string>();
     const visitedDirs = new Set<string>([cleanPath.normalize("NFC")]);
     const dirQueue: string[] = [cleanPath];
@@ -412,16 +437,16 @@ export class BaiduClient {
         : MAX_BFS_CONCURRENCY;
     const maxWorkers = Math.max(1, Math.min(MAX_BFS_CONCURRENCY, normalizedConcurrency));
 
-    return new Promise<BaiduFileItem[]>((resolve, reject) => {
+    return new Promise<BaiduListAllResult>((resolve, reject) => {
       let activeWorkers = 0;
       let firstError: unknown = null;
       let rootMissing = false;
       let settled = false;
 
-      const finishResolve = (items: BaiduFileItem[]): void => {
+      const finishResolve = (result: BaiduListAllResult): void => {
         if (settled) return;
         settled = true;
-        resolve(items);
+        resolve(result);
       };
 
       const finishReject = (err: unknown): void => {
@@ -476,9 +501,10 @@ export class BaiduClient {
             let addedSubdir = false;
             for (const item of data.list) {
               if (item.isdir === 1) {
-                const dirKey = item.path.normalize("NFC");
-                if (!visitedDirs.has(dirKey)) {
+                const dirKey = item.path.replace(/\/+$/, "").normalize("NFC");
+                if (dirKey && !visitedDirs.has(dirKey)) {
                   visitedDirs.add(dirKey);
+                  allDirs.push(item);
                   dirQueue.push(item.path);
                   addedSubdir = true;
                 }
@@ -511,7 +537,7 @@ export class BaiduClient {
           return;
         }
         if (rootMissing) {
-          finishResolve([]);
+          finishResolve({ files: [], dirs: [] });
           return;
         }
 
@@ -532,12 +558,53 @@ export class BaiduClient {
         }
 
         if (!settled && activeWorkers === 0 && dirQueue.length === 0) {
-          finishResolve(allFiles);
+          finishResolve({ files: allFiles, dirs: allDirs });
         }
       };
 
       schedule();
     });
+  }
+
+  /**
+   * Real-time fail-closed emptiness probe for a remote directory right before deletion.
+   * Uses `xpan/file?method=list&limit=1&folder=0` so any file or subdirectory (including
+   * ignored files or concurrent uploads from another device) immediately prevents recursive delete.
+   */
+  async checkDirectoryEmpty(remotePath: string): Promise<RemoteDirEmptyStatus> {
+    const cleanDir =
+      remotePath.length > 1 && remotePath.endsWith("/")
+        ? remotePath.slice(0, -1)
+        : remotePath || "/";
+
+    const resp = await this.requestWithRetry(
+      (token) => ({
+        url: `https://pan.baidu.com/rest/2.0/xpan/file?method=list&dir=${encodeURIComponent(
+          cleanDir
+        )}&order=name&desc=0&start=0&limit=1&web=web&folder=0&access_token=${encodeURIComponent(token)}`,
+        method: "GET"
+      }),
+      { expectJson: true }
+    );
+
+    if (resp.status !== 200) {
+      throw new Error(t("client.listHttpError", { status: resp.status }));
+    }
+
+    const data = parseJsonPreserveIds<BaiduListResponse>(resp.text);
+    if (data.errno === -9 || data.errno === 31066) {
+      return "missing";
+    }
+
+    const apiErr = getApiErrorCode(data);
+    if (apiErr !== null || (data.errno === undefined && !Array.isArray(data.list))) {
+      throw new Error(t("client.listApiError", { errno: apiErr ?? "missing_errno" }));
+    }
+
+    if (!data.list || data.list.length === 0) {
+      return "empty";
+    }
+    return "non-empty";
   }
 
   /**

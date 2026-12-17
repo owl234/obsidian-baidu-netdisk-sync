@@ -137,6 +137,10 @@ export const en = {
   "engine.staleGuardOfflineAborted": "Safety guard triggered: this device has not synced for {days} days and plans to upload {uploadCount} unexplained local-only files. Choose a recovery action in sync logs.",
   "engine.staleTrustCloudApplied": "Applied trust-cloud recovery: moving {trashed} unexplained local files to trash and restoring {restored} remote files.",
   "engine.staleMergeUploadApplied": "Proceeding with two-way merge and uploading {count} local-only files by user confirmation.",
+  "engine.cleanedEmptyRemoteDirs": "Cleaned up {count} empty remote folder(s) on Baidu Netdisk.",
+  "engine.cleanedEmptyLocalDirs": "Cleaned up {count} empty local folder(s).",
+  "engine.cleanEmptyRemoteDirFailed": "Skipped cleaning up empty remote folder ({path}): {detail}",
+  "engine.cleanEmptyLocalDirFailed": "Skipped cleaning up empty local folder ({path}): {detail}",
 
   // Plaintext migration
   "migration.alreadyRunning": "A sync task is already running. Please wait for it to finish.",
@@ -199,6 +203,8 @@ export const en = {
   "settings.syncPlugins.desc": "Sync installed third-party plugins across devices",
   "settings.syncThemes.name": "Sync themes and CSS snippets ({configDir}/themes & snippets)",
   "settings.syncThemes.desc": "Sync installed themes and custom CSS snippets across devices",
+  "settings.cleanEmptyFolders.name": "Clean up empty folders",
+  "settings.cleanEmptyFolders.desc": "Remove empty folders left behind on Baidu Netdisk after deletions and clean local folders emptied by remote deletions (never removes newly created local empty folders)",
   "settings.ignoredPatterns.name": "Global ignored patterns",
   "settings.ignoredPatterns.desc": "One glob pattern per line; excluded from sync and included in multi-device pairing exports",
   "settings.localIgnoredPatterns.name": "Device-only ignored patterns",

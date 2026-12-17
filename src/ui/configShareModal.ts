@@ -194,6 +194,9 @@ export class ImportConfigModal extends Modal {
             if (config.syncThemes !== undefined) {
               this.plugin.settings.syncThemes = config.syncThemes;
             }
+            if (config.cleanEmptyFolders !== undefined) {
+              this.plugin.settings.cleanEmptyFolders = config.cleanEmptyFolders;
+            }
             if (config.ignoredPatterns !== undefined) {
               this.plugin.settings.ignoredPatterns = config.ignoredPatterns;
             }
