@@ -2,6 +2,12 @@ import { App, Modal, Setting, ButtonComponent, Notice } from "obsidian";
 import { SyncEngine, SyncLogEntry, SyncState } from "../sync/engine";
 import { t } from "../i18n";
 
+interface AppWithCommands {
+  commands?: {
+    executeCommandById?: (commandId: string) => boolean | void;
+  };
+}
+
 const CONFIRM_ARM_TIMEOUT_MS = 8000;
 
 export class SyncLogModal extends Modal {
@@ -113,8 +119,9 @@ export class SyncLogModal extends Modal {
     const showForceDelete = this.engine.wasLastRunMassDeleteAborted();
     const showCorruptedHighlight = this.engine.wasLastRunManifestCorrupted();
     const showStaleGuard = this.engine.wasLastRunStaleGuardAborted();
+    const showConfigReload = this.engine.isConfigReloadRecommended();
     const staleInfo = showStaleGuard ? this.engine.getLastStaleGuardInfo() : null;
-    const signature = `${showForceDelete}:${showCorruptedHighlight}:${showStaleGuard}:${staleInfo?.reason ?? ""}:${staleInfo?.uploadCount ?? 0}`;
+    const signature = `${showForceDelete}:${showCorruptedHighlight}:${showStaleGuard}:${showConfigReload}:${staleInfo?.reason ?? ""}:${staleInfo?.uploadCount ?? 0}:${staleInfo?.conflictCount ?? 0}`;
     if (!force && signature === this.lastRecoverySignature) {
       return;
     }
@@ -135,16 +142,34 @@ export class SyncLogModal extends Modal {
       container.removeClass("baidu-sync-warning-box");
     }
 
+    if (showConfigReload) {
+      new Setting(container)
+        .setName(t("modal.log.configReloadName"))
+        .setDesc(t("modal.log.configReloadDesc"))
+        .addButton((btn) => {
+          btn
+            .setButtonText(t("modal.log.configReloadBtn"))
+            .setCta()
+            .onClick(() => {
+              this.engine.clearConfigReloadRecommended();
+              this.close();
+              (this.app as unknown as AppWithCommands).commands?.executeCommandById?.("app:reload");
+            });
+        });
+    }
+
     if (showStaleGuard && staleInfo) {
       const staleDesc =
         staleInfo.reason === "empty-baseline"
           ? t("modal.log.staleGuardDescEmpty", {
               uploadCount: staleInfo.uploadCount,
+              conflictCount: staleInfo.conflictCount,
               remoteCount: staleInfo.remoteCount
             })
           : t("modal.log.staleGuardDescOffline", {
               days: staleInfo.staleDays,
-              uploadCount: staleInfo.uploadCount
+              uploadCount: staleInfo.uploadCount,
+              conflictCount: staleInfo.conflictCount
             });
 
       new Setting(container)

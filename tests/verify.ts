@@ -181,9 +181,13 @@ function createMemoryVault(configDir = ".obsidian") {
       if (!f) throw new Error(`File not found: ${path}`);
       return f.data.slice(0);
     },
-    async writeBinary(path: string, data: ArrayBuffer): Promise<void> {
+    async writeBinary(path: string, data: ArrayBuffer, options?: { mtime?: number }): Promise<void> {
       ensureParentFolders(path);
-      files.set(path, { data: data.slice(0), mtime: Date.now() });
+      const mtime =
+        options?.mtime && Number.isFinite(options.mtime) && options.mtime > 0
+          ? Math.floor(options.mtime)
+          : Date.now();
+      files.set(path, { data: data.slice(0), mtime });
     },
     async read(path: string): Promise<string> {
       return bridge.readText(path);
@@ -4168,6 +4172,602 @@ async function testEmptyFolderCleanupSuite() {
   console.log("   All Issue #3 bidirectional empty folder cleanup tests passed!");
 }
 
+async function testIssue4AntiOldOverwriteSuite() {
+  console.log(
+    "-> Testing Issue #4 anti-old-overwrite defenses (remote-present mtime-drift MD5 check, Baidu local_mtime propagation & clock-skew clamp, .obsidian cloud-wins + stale-RAM writeback restore, StaleGuard conflict/overwrite blocking & trust-cloud trash)..."
+  );
+
+  const basePath = "/apps/obsidian_vault";
+
+  interface Issue4RemoteEntry {
+    path: string;
+    fsId: string;
+    data: ArrayBuffer;
+    serverMtimeSec: number;
+    localMtimeSec?: number;
+  }
+
+  function createTimestampedCloud() {
+    const files = new Map<string, Issue4RemoteEntry>();
+    const pendingUploads = new Map<string, { path: string; chunks: Map<number, ArrayBuffer>; localMtimeSec?: number }>();
+    let nextFsId = 900000000000001n;
+    let nextUploadId = 1;
+    let serverClockSec = Math.floor(Date.now() / 1000);
+    const createdLocalMtimes: Array<{ path: string; localMtimeSec?: number }> = [];
+
+    const setServerClockSec = (sec: number) => {
+      serverClockSec = sec;
+    };
+
+    const mockHttp: HttpRequestFn = async (param: HttpRequestParam) => {
+      const url = new URL(param.url);
+      const method = url.searchParams.get("method") || "";
+
+      if (param.url.includes("/xpan/multimedia") && method === "listall") {
+        const prefix = `${(url.searchParams.get("path") || "").replace(/\/+$/, "")}/`;
+        const list = Array.from(files.values())
+          .filter((f) => f.path.startsWith(prefix))
+          .map((f) => ({
+            fs_id: f.fsId,
+            path: f.path,
+            server_filename: f.path.split("/").pop() || "",
+            size: f.data.byteLength,
+            isdir: 0,
+            server_mtime: f.serverMtimeSec,
+            server_ctime: f.serverMtimeSec,
+            local_mtime: f.localMtimeSec ?? f.serverMtimeSec,
+            local_ctime: f.localMtimeSec ?? f.serverMtimeSec,
+            md5: md5(f.data)
+          }));
+        return makeJsonResponse({ errno: 0, has_more: 0, cursor: list.length, list });
+      }
+
+      if (param.url.includes("/xpan/multimedia") && method === "filemetas") {
+        const fsids: string[] = JSON.parse(url.searchParams.get("fsids") || "[]").map(String);
+        const list = [];
+        for (const f of files.values()) {
+          if (fsids.includes(f.fsId)) {
+            list.push({
+              fs_id: f.fsId,
+              path: f.path,
+              server_filename: f.path.split("/").pop() || "",
+              size: f.data.byteLength,
+              isdir: 0,
+              category: 6,
+              md5: md5(f.data),
+              dlink: `https://dl.example.test/file?fs_id=${f.fsId}`
+            });
+          }
+        }
+        return makeJsonResponse({ errno: 0, list });
+      }
+
+      if (param.url.startsWith("https://dl.example.test/file")) {
+        const fsId = url.searchParams.get("fs_id") || "";
+        for (const f of files.values()) {
+          if (f.fsId === fsId) {
+            return makeBinaryResponse(f.data.slice(0));
+          }
+        }
+        return makeJsonResponse({ error_code: 31066, error_msg: "not found" }, 404);
+      }
+
+      if (param.url.includes("/xpan/file") && method === "precreate") {
+        const body = new URLSearchParams(String(param.body || ""));
+        const path = body.get("path") || "";
+        const blockList: string[] = JSON.parse(body.get("block_list") || "[]");
+        const lmRaw = body.get("local_mtime");
+        const localMtimeSec = lmRaw ? Number(lmRaw) : undefined;
+        const uploadid = `up-${nextUploadId++}`;
+        pendingUploads.set(uploadid, { path, chunks: new Map(), localMtimeSec });
+        return makeJsonResponse({
+          errno: 0,
+          path,
+          uploadid,
+          return_type: 1,
+          block_list: blockList.map((_, idx) => idx)
+        });
+      }
+
+      if (param.url.includes("/pcs/superfile2") && method === "upload") {
+        const uploadid = url.searchParams.get("uploadid") || "";
+        const partseq = Number(url.searchParams.get("partseq") || "0");
+        const pending = pendingUploads.get(uploadid);
+        assert.ok(pending, `Unknown uploadid: ${uploadid}`);
+        const raw = new Uint8Array(param.body as ArrayBuffer);
+        // Extract multipart payload between \r\n\r\n and trailing \r\n--
+        const text = new TextDecoder("latin1").decode(raw);
+        const headerEnd = text.indexOf("\r\n\r\n");
+        const bodyStart = headerEnd + 4;
+        const closingIdx = text.lastIndexOf("\r\n--");
+        const slice = raw.slice(bodyStart, closingIdx).buffer;
+        pending!.chunks.set(partseq, slice);
+        return makeJsonResponse({ md5: md5(slice) });
+      }
+
+      if (param.url.includes("/xpan/file") && method === "create") {
+        const body = new URLSearchParams(String(param.body || ""));
+        const path = body.get("path") || "";
+        const uploadid = body.get("uploadid") || "";
+        const lmRaw = body.get("local_mtime");
+        const localMtimeSec = lmRaw ? Number(lmRaw) : undefined;
+        const pending = pendingUploads.get(uploadid);
+        assert.ok(pending, `Unknown uploadid on create: ${uploadid}`);
+        const parts = Array.from(pending!.chunks.entries())
+          .sort((a, b) => a[0] - b[0])
+          .map(([, buf]) => new Uint8Array(buf));
+        const total = parts.reduce((acc, p) => acc + p.byteLength, 0);
+        const merged = new Uint8Array(total);
+        let offset = 0;
+        for (const p of parts) {
+          merged.set(p, offset);
+          offset += p.byteLength;
+        }
+        pendingUploads.delete(uploadid);
+
+        const fsId = String(nextFsId++);
+        const effectiveLocalMtime = localMtimeSec ?? pending!.localMtimeSec;
+        createdLocalMtimes.push({ path, localMtimeSec: effectiveLocalMtime });
+        files.set(path, {
+          path,
+          fsId,
+          data: merged.buffer,
+          serverMtimeSec: serverClockSec,
+          localMtimeSec: effectiveLocalMtime
+        });
+        return makeJsonResponse({
+          errno: 0,
+          fs_id: fsId,
+          md5: md5(merged.buffer),
+          server_filename: path.split("/").pop() || "",
+          category: 6,
+          path,
+          size: merged.byteLength,
+          ctime: serverClockSec,
+          mtime: serverClockSec,
+          isdir: 0
+        });
+      }
+
+      if (param.url.includes("/xpan/file") && method === "filemanager") {
+        const body = new URLSearchParams(String(param.body || ""));
+        const filelist: string[] = JSON.parse(body.get("filelist") || "[]");
+        for (const p of filelist) {
+          files.delete(p);
+        }
+        return makeJsonResponse({ errno: 0, info: [] });
+      }
+
+      throw new Error(`Unexpected mock HTTP: ${param.url}`);
+    };
+
+    const makeDevice = (
+      deviceId: string,
+      overrides: Partial<BaiduSyncSettings> = {}
+    ) => {
+      const vault = createMemoryVault(".obsidian");
+      let settings: BaiduSyncSettings = {
+        ...DEFAULT_SETTINGS,
+        appKey: "TEST_KEY",
+        appSecret: "TEST_SECRET",
+        accessToken: "TEST_ACCESS",
+        refreshToken: "TEST_REFRESH",
+        tokenExpiresAt: Date.now() + 14 * 86_400_000,
+        remoteBasePath: basePath,
+        conflictStrategy: "copy",
+        syncObsidianConfig: true,
+        syncPlugins: true,
+        syncThemes: true,
+        cleanEmptyFolders: false,
+        deviceId,
+        ...overrides
+      };
+      const oauth = new BaiduOAuthManager(() => settings, async (s) => { settings = s; }, mockHttp);
+      const client = new BaiduClient(oauth, mockHttp, { delayFn: zeroDelay });
+      const manifestMgr = new ManifestManager(vault, ".obsidian/plugins/baidu-netdisk-sync/sync_manifest.json");
+      const engine = new SyncEngine(vault, () => settings, async (s) => { settings = s; }, client, manifestMgr);
+      return {
+        vault,
+        client,
+        manifestMgr,
+        engine,
+        setSettings: (patch: Partial<BaiduSyncSettings>) => {
+          settings = { ...settings, ...patch };
+        }
+      };
+    };
+
+    return { files, createdLocalMtimes, setServerClockSec, makeDevice };
+  }
+
+  // 1. Bug #1 fix: Mobile mtime drift on unchanged content when Desktop changed file size (both Plaintext & E2EE)
+  for (const enableE2EE of [false, true]) {
+    const cloud = createTimestampedCloud();
+    const baseSec = Math.floor(Date.now() / 1000) - 3600;
+    cloud.setServerClockSec(baseSec);
+
+    const e2eeOpts: Partial<BaiduSyncSettings> = enableE2EE
+      ? { enableE2EE: true, e2eePassword: "Issue4-E2EE-Password!" }
+      : { enableE2EE: false };
+
+    const desktop = cloud.makeDevice("dev-desktop00000000000001", e2eeOpts);
+    const mobile = cloud.makeDevice("dev-mobile000000000000001", e2eeOpts);
+
+    desktop.vault.seedFile("Notes/Report.md", "v1 short", baseSec * 1000);
+    assert.strictEqual((await desktop.engine.startSync(false)).success, true);
+    assert.strictEqual((await mobile.engine.startSync(false)).success, true);
+
+    // Desktop edits Report.md (different byte length!) and uploads at baseSec + 600
+    cloud.setServerClockSec(baseSec + 600);
+    desktop.vault.seedFile(
+      "Notes/Report.md",
+      "v2 desktop edited with much longer content so local.size !== remote.size",
+      (baseSec + 600) * 1000
+    );
+    assert.strictEqual((await desktop.engine.startSync(false)).success, true);
+
+    // Mobile's untouched v1 file suffers mtime drift to baseSec + 1200 (NEWER than Desktop!)
+    // Previously populateCandidateLocalMd5 skipped hashing local.md5 because local.size !== remote.size (or E2EE),
+    // causing FALSE CONFLICT with winner="local" that overwrote Desktop's v2 with Mobile's v1!
+    mobile.vault.seedFile("Notes/Report.md", "v1 short", (baseSec + 1200) * 1000);
+
+    const mobileRes = await mobile.engine.startSync(false);
+    assert.strictEqual(mobileRes.success, true, `Mobile sync failed (E2EE=${enableE2EE})`);
+    assert.strictEqual(mobileRes.stats.conflicts, 0, `mtime drift with unchanged bytes MUST NOT conflict (E2EE=${enableE2EE})`);
+    assert.strictEqual(mobileRes.stats.uploaded, 0, `mtime drift with unchanged bytes MUST NOT upload (E2EE=${enableE2EE})`);
+    assert.strictEqual(mobileRes.stats.downloaded, 1);
+    assert.strictEqual(
+      mobile.vault.readText("Notes/Report.md"),
+      "v2 desktop edited with much longer content so local.size !== remote.size",
+      `Mobile must receive Desktop's v2 cleanly (E2EE=${enableE2EE})`
+    );
+    // Verify downloaded file preserved Desktop's content mtime!
+    assert.strictEqual(
+      mobile.vault.files.get("Notes/Report.md")?.mtime,
+      (baseSec + 600) * 1000,
+      `Downloaded file should preserve remote content mtime (E2EE=${enableE2EE})`
+    );
+  }
+
+  // 2. Baidu local_mtime propagation prevents delayed-upload inversion (Mobile edits yesterday, uploads today; Desktop edits today)
+  {
+    const cloud = createTimestampedCloud();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const twoDaysAgoSec = nowSec - 2 * 86400;
+    const yesterdaySec = nowSec - 86400;
+    const tenMinAgoSec = nowSec - 600;
+
+    cloud.setServerClockSec(twoDaysAgoSec);
+    const desktop = cloud.makeDevice("dev-desktop00000000000002");
+    const mobile = cloud.makeDevice("dev-mobile000000000000002");
+
+    desktop.vault.seedFile("Journal.md", "base version", twoDaysAgoSec * 1000);
+    assert.strictEqual((await desktop.engine.startSync(false)).success, true);
+    assert.strictEqual((await mobile.engine.startSync(false)).success, true);
+
+    // Yesterday: Mobile makes a small offline edit (doesn't sync yet)
+    mobile.vault.seedFile("Journal.md", "mobile yesterday edit", yesterdaySec * 1000);
+    // Today (10 min ago): Desktop writes important new notes (hasn't synced yet)
+    desktop.vault.seedFile("Journal.md", "desktop today important notes", tenMinAgoSec * 1000);
+
+    // Today (now): Mobile comes online FIRST and uploads yesterday's edit -> Baidu stamps server_mtime = nowSec, local_mtime = yesterdaySec
+    cloud.setServerClockSec(nowSec);
+    const mobUp = await mobile.engine.startSync(false);
+    assert.strictEqual(mobUp.success, true);
+    const uploadedMeta = cloud.files.get(`${basePath}/Journal.md`)!;
+    assert.strictEqual(uploadedMeta.serverMtimeSec, nowSec);
+    assert.strictEqual(uploadedMeta.localMtimeSec, yesterdaySec, "Uploader must propagate real local_mtime to Baidu");
+
+    // 1 minute later: Desktop syncs. Previously desktop(tenMinAgo) < server_mtime(nowSec) let Mobile's YESTERDAY edit overwrite Desktop!
+    cloud.setServerClockSec(nowSec + 60);
+    const deskRes = await desktop.engine.startSync(false);
+    assert.strictEqual(deskRes.success, true);
+    assert.strictEqual(deskRes.stats.conflicts, 1);
+    assert.strictEqual(
+      desktop.vault.readText("Journal.md"),
+      "desktop today important notes",
+      "Desktop's newer true edit time MUST remain main Journal.md"
+    );
+    assert.strictEqual(
+      new TextDecoder().decode(cloud.files.get(`${basePath}/Journal.md`)!.data),
+      "desktop today important notes",
+      "Cloud main Journal.md MUST hold Desktop's newer edit"
+    );
+    const conflictFile = Array.from(desktop.vault.files.keys()).find((k) => k.startsWith("Journal.conflict-"));
+    assert.ok(conflictFile, "Mobile's yesterday edit must be preserved in conflict copy");
+    assert.strictEqual(desktop.vault.readText(conflictFile!), "mobile yesterday edit");
+
+    // Future-clock skew clamp test: remote item with bogus local_mtime 1 day ahead of server_mtime is clamped to server_mtime
+    const futureRemote = cloud.files.get(`${basePath}/Journal.md`)!;
+    futureRemote.localMtimeSec = futureRemote.serverMtimeSec + 86400; // bogus future clock
+    desktop.vault.seedFile("Journal.md", "desktop even newer", (futureRemote.serverMtimeSec + 120) * 1000);
+    futureRemote.data = new TextEncoder().encode("skewed device edit").slice().buffer;
+    futureRemote.fsId = "999999999999999";
+    const skewRes = await desktop.engine.startSync(false);
+    assert.strictEqual(skewRes.success, true);
+    assert.strictEqual(
+      desktop.vault.readText("Journal.md"),
+      "desktop even newer",
+      "Clamped bogus future local_mtime must NOT beat a legitimate newer edit"
+    );
+  }
+
+  // 3. .obsidian config conflict ALWAYS keeps cloud as main + same-session stale-RAM writeback intercept & auto-restore
+  {
+    const cloud = createTimestampedCloud();
+    const t0 = Math.floor(Date.now() / 1000) - 3600;
+    cloud.setServerClockSec(t0);
+
+    const desktop = cloud.makeDevice("dev-desktop00000000000003");
+    const mobile = cloud.makeDevice("dev-mobile000000000000003");
+
+    const v1Cfg = JSON.stringify({ theme: "light", lastOpened: 1 });
+    const v2DesktopCfg = JSON.stringify({ theme: "dark", fontSize: 16, lastOpened: 2 });
+    const v1MobileStartupTouched = JSON.stringify({ theme: "light", lastOpened: 999 });
+
+    desktop.vault.seedFile(".obsidian/plugins/demo-plugin/data.json", v1Cfg, t0 * 1000);
+    assert.strictEqual((await desktop.engine.startSync(false)).success, true);
+    assert.strictEqual((await mobile.engine.startSync(false)).success, true);
+
+    // Desktop updates config at t0 + 600 and syncs
+    cloud.setServerClockSec(t0 + 600);
+    desktop.vault.seedFile(".obsidian/plugins/demo-plugin/data.json", v2DesktopCfg, (t0 + 600) * 1000);
+    assert.strictEqual((await desktop.engine.startSync(false)).success, true);
+
+    // Mobile launches at t0 + 1200 (NEWER mtime!) and plugin modifies its old data.json during startup 3s window
+    mobile.vault.seedFile(".obsidian/plugins/demo-plugin/data.json", v1MobileStartupTouched, (t0 + 1200) * 1000);
+    cloud.setServerClockSec(t0 + 1205);
+    const mobCfgConflict = await mobile.engine.startSync(false);
+    assert.strictEqual(mobCfgConflict.success, true);
+    assert.strictEqual(mobCfgConflict.stats.conflicts, 1);
+    assert.strictEqual(mobCfgConflict.configUpdated, true);
+    assert.strictEqual(mobile.engine.isConfigReloadRecommended(), true);
+    // Cloud (Desktop v2) MUST win main path even though Mobile had newer mtime!
+    assert.strictEqual(
+      mobile.vault.readText(".obsidian/plugins/demo-plugin/data.json"),
+      v2DesktopCfg,
+      ".obsidian conflict MUST keep Desktop's cloud config as main"
+    );
+    assert.strictEqual(
+      new TextDecoder().decode(cloud.files.get(`${basePath}/.obsidian/plugins/demo-plugin/data.json`)!.data),
+      v2DesktopCfg,
+      "Cloud main .obsidian config MUST NEVER be overwritten by Mobile's startup-touched config"
+    );
+
+    // Same-session Stale-RAM Writeback Guard:
+    // User did NOT reload Obsidian Mobile yet; running plugin dumps its stale pre-download RAM (v1MobileStartupTouched)
+    // back to disk with an even newer mtime (t0 + 1800)!
+    mobile.vault.seedFile(".obsidian/plugins/demo-plugin/data.json", v1MobileStartupTouched, (t0 + 1800) * 1000);
+    cloud.setServerClockSec(t0 + 1805);
+    const mobStaleGuard = await mobile.engine.startSync(false);
+    assert.strictEqual(mobStaleGuard.success, true);
+    assert.strictEqual(mobStaleGuard.staleConfigRestored, 1, "Must detect and restore same-session stale-RAM config writeback");
+    assert.strictEqual(mobStaleGuard.stats.uploaded, 0, "Blocked stale-RAM writeback MUST NOT upload");
+    assert.strictEqual(
+      mobile.vault.readText(".obsidian/plugins/demo-plugin/data.json"),
+      v2DesktopCfg,
+      "Disk must be auto-restored back to cloud v2 so next Obsidian reload loads v2 cleanly"
+    );
+    assert.strictEqual(
+      new TextDecoder().decode(cloud.files.get(`${basePath}/.obsidian/plugins/demo-plugin/data.json`)!.data),
+      v2DesktopCfg,
+      "Cloud v2 must stay intact"
+    );
+
+    // Genuine brand-new edit by user (v3, distinct MD5 from stale v1) uploads normally!
+    const v3Genuine = JSON.stringify({ theme: "nord", fontSize: 18, lastOpened: 3 });
+    mobile.vault.seedFile(".obsidian/plugins/demo-plugin/data.json", v3Genuine, (t0 + 2400) * 1000);
+    cloud.setServerClockSec(t0 + 2405);
+    const mobGenuineUp = await mobile.engine.startSync(false);
+    assert.strictEqual(mobGenuineUp.success, true);
+    assert.strictEqual(mobGenuineUp.stats.uploaded, 1);
+    assert.strictEqual(
+      new TextDecoder().decode(cloud.files.get(`${basePath}/.obsidian/plugins/demo-plugin/data.json`)!.data),
+      v3Genuine
+    );
+  }
+
+  // 4. Expanded StaleGuard covers empty-baseline & stale-device CONFLICT/overwrite-UPLOAD
+  {
+    const cloud = createTimestampedCloud();
+    const t0 = Math.floor(Date.now() / 1000) - 3600;
+    cloud.setServerClockSec(t0);
+
+    const desktop = cloud.makeDevice("dev-desktop00000000000004");
+    desktop.vault.seedFile("Important.md", "Desktop NEW content", t0 * 1000);
+    assert.strictEqual((await desktop.engine.startSync(false)).success, true);
+
+    // 4a. Empty-baseline device with copied older vault whose copy-mtime is NEWER than cloud
+    const freshTrust = cloud.makeDevice("dev-fresh-trust0000000001");
+    freshTrust.vault.seedFile("Important.md", "Mobile OLD copied content", (t0 + 1800) * 1000);
+
+    const blocked = await freshTrust.engine.startSync(false);
+    assert.strictEqual(blocked.success, false);
+    assert.strictEqual(blocked.staleGuardAborted, true, "Empty-baseline CONFLICT MUST trip StaleGuard");
+    assert.strictEqual(freshTrust.engine.getLastStaleGuardInfo()?.reason, "empty-baseline");
+    assert.strictEqual(freshTrust.engine.getLastStaleGuardInfo()?.conflictCount, 1);
+    assert.strictEqual(
+      new TextDecoder().decode(cloud.files.get(`${basePath}/Important.md`)!.data),
+      "Desktop NEW content",
+      "Aborted StaleGuard must leave cloud untouched"
+    );
+
+    // Resolve via trust-cloud -> trashes local differing file safely & pulls cloud version (0 cloud conflicts!)
+    const trustRes = await freshTrust.engine.startSync(false, { staleResolution: "trust-cloud" });
+    assert.strictEqual(trustRes.success, true);
+    assert.ok(
+      freshTrust.vault.trashed.includes("Important.md"),
+      "trust-cloud must move overwritten local differing file to .trash first for zero data loss"
+    );
+    assert.strictEqual(freshTrust.vault.readText("Important.md"), "Desktop NEW content");
+    assert.strictEqual(
+      Array.from(cloud.files.keys()).some((k) => k.includes(".conflict-")),
+      false,
+      "trust-cloud must NOT pollute cloud with conflict files"
+    );
+
+    // 4b. Empty-baseline resolved via merge-upload -> still keeps cloud as main (!manifest preferRemote)
+    const freshMerge = cloud.makeDevice("dev-fresh-merge0000000001");
+    freshMerge.vault.seedFile("Important.md", "Mobile OLD copied content", (t0 + 1800) * 1000);
+    assert.strictEqual((await freshMerge.engine.startSync(false)).staleGuardAborted, true);
+
+    const mergeRes = await freshMerge.engine.startSync(false, { staleResolution: "merge-upload" });
+    assert.strictEqual(mergeRes.success, true);
+    assert.strictEqual(mergeRes.stats.conflicts, 1);
+    assert.strictEqual(
+      freshMerge.vault.readText("Important.md"),
+      "Desktop NEW content",
+      "Empty-baseline merge-upload MUST keep cloud as main even if copied local mtime is newer"
+    );
+    assert.strictEqual(
+      new TextDecoder().decode(cloud.files.get(`${basePath}/Important.md`)!.data),
+      "Desktop NEW content"
+    );
+    const savedCopy = Array.from(freshMerge.vault.files.keys()).find((k) => k.startsWith("Important.conflict-"));
+    assert.ok(savedCopy, "Local differing copy must still be preserved as .conflict-*");
+    assert.strictEqual(freshMerge.vault.readText(savedCopy!), "Mobile OLD copied content");
+
+    // 4c. Stale device (>30 days offline) with overwrite-UPLOAD trips StaleGuard; trust-cloud trashes local & pulls cloud
+    const staleDev = cloud.makeDevice("dev-stale-over00000000001", { staleSyncThresholdDays: 30 });
+    assert.strictEqual((await staleDev.engine.startSync(false)).success, true);
+    staleDev.manifestMgr.updateLastSyncTime(Date.now() - 45 * 86_400_000);
+    await staleDev.manifestMgr.save();
+    staleDev.vault.seedFile("Important.md", "Stale offline edit", Date.now());
+
+    const staleAbort = await staleDev.engine.startSync(false);
+    assert.strictEqual(staleAbort.success, false);
+    assert.strictEqual(staleAbort.staleGuardAborted, true, "Stale device overwrite-UPLOAD MUST trip StaleGuard");
+    assert.strictEqual(staleDev.engine.getLastStaleGuardInfo()?.reason, "stale-days");
+    assert.strictEqual(staleDev.engine.getLastStaleGuardInfo()?.conflictCount, 1);
+
+    const staleTrust = await staleDev.engine.startSync(false, { staleResolution: "trust-cloud" });
+    assert.strictEqual(staleTrust.success, true);
+    assert.ok(staleDev.vault.trashed.includes("Important.md"));
+    assert.strictEqual(staleDev.vault.readText("Important.md"), "Desktop NEW content");
+  }
+
+  // 5. Rapid upload (return_type === 2) prioritizes info.server_mtime over info.mtime
+  {
+    const mockRapidHttp: HttpRequestFn = async (param) => {
+      if (param.url.includes("method=precreate")) {
+        return makeJsonResponse({
+          errno: 0,
+          path: "/apps/obsidian_vault/rapid.md",
+          uploadid: "",
+          return_type: 2,
+          block_list: [],
+          info: {
+            fs_id: "777777777777777",
+            path: "/apps/obsidian_vault/rapid.md",
+            size: 5,
+            mtime: 1700000000,
+            server_mtime: 1750000000
+          }
+        });
+      }
+      throw new Error(`Unexpected rapid URL: ${param.url}`);
+    };
+    let s: BaiduSyncSettings = {
+      ...DEFAULT_SETTINGS,
+      appKey: "K",
+      appSecret: "S",
+      accessToken: "A",
+      refreshToken: "R",
+      tokenExpiresAt: Date.now() + 86_400_000
+    };
+    const oauth = new BaiduOAuthManager(() => s, async (n) => { s = n; }, mockRapidHttp);
+    const client = new BaiduClient(oauth, mockRapidHttp, { delayFn: zeroDelay });
+    const uploader = new BaiduUploader(client);
+    const res = await uploader.uploadFile(
+      "/apps/obsidian_vault/rapid.md",
+      new TextEncoder().encode("hello").slice().buffer,
+      { localMtimeMs: 1700000000 * 1000 }
+    );
+    assert.strictEqual(res.mtime, 1750000000, "Rapid upload must prioritize info.server_mtime over info.mtime");
+    assert.strictEqual(res.server_mtime, 1750000000);
+  }
+
+  // 6. Real Baidu obfuscated MD5 (non-hex char like 'h'/'i') on resetLocalBaseline() MUST NOT false-trip StaleGuard
+  {
+    const baseSec = Math.floor(Date.now() / 1000) - 600;
+    const fileContent = new TextEncoder().encode("identical local and baidu content").slice().buffer;
+    const obfuscatedBaiduMd5 = "1cff324b5h90139991c1a8b50bdfddd2"; // real Baidu obfuscated format (non-hex 'h')
+    const mockObfHttp: HttpRequestFn = async (param) => {
+      const url = new URL(param.url);
+      const method = url.searchParams.get("method") || "";
+      if (param.url.includes("/xpan/multimedia") && method === "listall") {
+        return makeJsonResponse({
+          errno: 0,
+          has_more: 0,
+          cursor: 1,
+          list: [
+            {
+              fs_id: "888888888888888",
+              path: `${basePath}/Same.md`,
+              server_filename: "Same.md",
+              size: fileContent.byteLength,
+              isdir: 0,
+              server_mtime: baseSec,
+              server_ctime: baseSec,
+              local_mtime: baseSec,
+              md5: obfuscatedBaiduMd5
+            }
+          ]
+        });
+      }
+      if (param.url.includes("/xpan/multimedia") && method === "filemetas") {
+        return makeJsonResponse({
+          errno: 0,
+          list: [
+            {
+              fs_id: "888888888888888",
+              path: `${basePath}/Same.md`,
+              server_filename: "Same.md",
+              size: fileContent.byteLength,
+              isdir: 0,
+              category: 6,
+              md5: obfuscatedBaiduMd5,
+              dlink: "https://dl.example.test/obf?fs_id=888888888888888"
+            }
+          ]
+        });
+      }
+      if (param.url.startsWith("https://dl.example.test/obf")) {
+        return makeBinaryResponse(fileContent.slice(0));
+      }
+      throw new Error(`Unexpected obf mock HTTP: ${param.url}`);
+    };
+
+    const vault = createMemoryVault(".obsidian");
+    vault.seedFile("Same.md", fileContent, baseSec * 1000);
+    let s: BaiduSyncSettings = {
+      ...DEFAULT_SETTINGS,
+      appKey: "K",
+      appSecret: "S",
+      accessToken: "A",
+      refreshToken: "R",
+      tokenExpiresAt: Date.now() + 14 * 86_400_000,
+      remoteBasePath: basePath,
+      cleanEmptyFolders: false,
+      deviceId: "dev-obf0000000000000000001"
+    };
+    const oauth = new BaiduOAuthManager(() => s, async (n) => { s = n; }, mockObfHttp);
+    const client = new BaiduClient(oauth, mockObfHttp, { delayFn: zeroDelay });
+    const manifestMgr = new ManifestManager(vault, ".obsidian/plugins/baidu-netdisk-sync/sync_manifest.json");
+    const engine = new SyncEngine(vault, () => s, async (n) => { s = n; }, client, manifestMgr);
+
+    const res = await engine.startSync(false);
+    assert.strictEqual(res.success, true, "Identical file with obfuscated Baidu MD5 after resetLocalBaseline must NOT trip StaleGuard");
+    assert.strictEqual(res.staleGuardAborted, undefined);
+    assert.strictEqual(res.stats.uploaded, 0);
+    assert.strictEqual(res.stats.downloaded, 0);
+    assert.strictEqual(res.stats.conflicts, 0);
+    assert.strictEqual(manifestMgr.get("Same.md")?.localMd5, md5(fileContent), "Manifest must record true local plaintext MD5");
+  }
+
+  console.log("   All Issue #4 anti-old-overwrite protection tests passed!");
+}
+
 async function runAll() {
   testMD5();
   testI18n();
@@ -4184,6 +4784,7 @@ async function runAll() {
   await testStaleDeviceDeletionDefenseSuite();
   await testListallPersistenceAndParallelBfsSuite();
   await testEmptyFolderCleanupSuite();
+  await testIssue4AntiOldOverwriteSuite();
   console.log("🎉 All unit & integration tests passed successfully!");
 }
 

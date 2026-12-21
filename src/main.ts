@@ -11,7 +11,7 @@ import {
 import { HttpRequestFn, HttpRequestParam, HttpResponse } from "./baidu/types";
 import { ManifestManager } from "./sync/manifest";
 import { TombstoneManager, generateDeviceId, isValidDeviceId } from "./sync/tombstone";
-import { SyncEngine, VaultSyncBridge } from "./sync/engine";
+import { SyncEngine, SyncRunResult, VaultSyncBridge, VaultWriteOptions } from "./sync/engine";
 import { HTTP_REQUEST_TIMEOUT_MS, withTimeout } from "./sync/timeout";
 import { StatusBarManager } from "./ui/statusBar";
 import { SyncLogModal } from "./ui/logModal";
@@ -39,6 +39,12 @@ const obsidianHttpRequest: HttpRequestFn = async (param: HttpRequestParam): Prom
   };
 };
 
+interface AppWithCommands {
+  commands?: {
+    executeCommandById?: (commandId: string) => boolean | void;
+  };
+}
+
 export default class BaiduSyncPlugin extends Plugin {
   settings: BaiduSyncSettings = { ...DEFAULT_SETTINGS };
   oauth!: BaiduOAuthManager;
@@ -55,6 +61,7 @@ export default class BaiduSyncPlugin extends Plugin {
   private ribbonIconEl: HTMLElement | null = null;
   private activeLogModal: SyncLogModal | null = null;
   private guardModalAutoOpened = false;
+  private configReloadNotified = false;
   private unsubscribeRibbonState?: () => void;
 
   async onload(): Promise<void> {
@@ -134,7 +141,21 @@ export default class BaiduSyncPlugin extends Plugin {
         }
       },
       readBinary: (path: string) => this.app.vault.adapter.readBinary(path),
-      writeBinary: (path: string, data: ArrayBuffer) => this.app.vault.adapter.writeBinary(path, data),
+      writeBinary: async (path: string, data: ArrayBuffer, options?: VaultWriteOptions) => {
+        const writeOpts =
+          options?.mtime && Number.isFinite(options.mtime) && options.mtime > 0
+            ? { mtime: Math.floor(options.mtime) }
+            : undefined;
+        const isHiddenPath = path.split("/").some((seg) => seg.startsWith("."));
+        if (!isHiddenPath) {
+          const existing = this.app.vault.getAbstractFileByPath(path);
+          if (existing && existing instanceof TFile) {
+            await this.app.vault.modifyBinary(existing, data, writeOpts);
+            return;
+          }
+        }
+        await this.app.vault.adapter.writeBinary(path, data, writeOpts);
+      },
       trashFile: async (path: string) => {
         const file = this.app.vault.getAbstractFileByPath(path);
         if (file && file instanceof TFile) {
@@ -300,11 +321,43 @@ export default class BaiduSyncPlugin extends Plugin {
     modal.open();
   }
 
+  private notifyConfigReloadIfNeeded(res: SyncRunResult): void {
+    const restoredCount = res.staleConfigRestored ?? 0;
+    if (!res.configUpdated && restoredCount <= 0) {
+      return;
+    }
+    if (restoredCount <= 0 && this.configReloadNotified) {
+      return;
+    }
+    this.configReloadNotified = true;
+
+    const frag = createFragment();
+    const wrap = frag.createDiv({ cls: "baidu-sync-notice-wrap" });
+    wrap.createDiv({
+      text:
+        restoredCount > 0
+          ? t("notice.staleConfigRestoredPrompt", { count: restoredCount })
+          : t("notice.configReloadPrompt")
+    });
+    const actions = wrap.createDiv({ cls: "baidu-sync-notice-actions" });
+    const reloadBtn = actions.createEl("button", {
+      text: t("notice.reloadNowBtn"),
+      cls: "mod-cta baidu-sync-notice-btn"
+    });
+    const notice = new Notice(frag, 15000);
+    reloadBtn.addEventListener("click", () => {
+      notice.hide();
+      this.engine.clearConfigReloadRecommended();
+      (this.app as unknown as AppWithCommands).commands?.executeCommandById?.("app:reload");
+    });
+  }
+
   private async triggerManualSync(): Promise<void> {
     new Notice(t("notice.syncStarting"));
     const res = await this.engine.startSync(false);
     if (res.success) {
       new Notice(t("notice.syncSuccess"));
+      this.notifyConfigReloadIfNeeded(res);
     } else if (res.massDeleteAborted || res.manifestCorrupted || res.staleGuardAborted) {
       this.guardModalAutoOpened = true;
       this.openLogModal();
@@ -315,7 +368,9 @@ export default class BaiduSyncPlugin extends Plugin {
 
   private async triggerBackgroundSync(): Promise<void> {
     const res = await this.engine.startSync(true);
-    if (
+    if (res.success) {
+      this.notifyConfigReloadIfNeeded(res);
+    } else if (
       Platform.isMobile &&
       !this.guardModalAutoOpened &&
       (res.massDeleteAborted || res.manifestCorrupted || res.staleGuardAborted)

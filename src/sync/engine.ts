@@ -2,7 +2,7 @@ import { BaiduSyncSettings } from "../settings/settings";
 import { BaiduClient, MAX_BFS_CONCURRENCY } from "../baidu/client";
 import { BaiduUploader } from "../baidu/uploader";
 import { BaiduDownloader } from "../baidu/downloader";
-import { BaiduFileMeta, FatalApiError, sanitizeErrorMessage } from "../baidu/types";
+import { BaiduCreateResponse, BaiduFileMeta, FatalApiError, sanitizeErrorMessage } from "../baidu/types";
 import { ManifestItem, ManifestManager, ManifestStorageAdapter } from "./manifest";
 import {
   RemoteTombstoneShardRef,
@@ -29,9 +29,12 @@ import {
   LocalFileInfo,
   RemoteFileInfo,
   buildConflictPath,
-  getBaselinePlainMd5
+  getBaselinePlainMd5,
+  getRemoteContentMtime,
+  isStandardHexMd5
 } from "./planner";
 import { md5 } from "../crypto/md5";
+import { E2EE_V1_OVERHEAD, E2EE_V2_OVERHEAD } from "../crypto/e2ee";
 import { t } from "../i18n";
 
 export type SyncState = "idle" | "preparing" | "diffing" | "syncing" | "error";
@@ -58,6 +61,10 @@ export interface VaultFileStat {
   size: number;
 }
 
+export interface VaultWriteOptions {
+  mtime?: number;
+}
+
 export interface VaultSyncBridge {
   configDir: string;
   exists(path: string): Promise<boolean>;
@@ -75,7 +82,7 @@ export interface VaultSyncBridge {
    */
   rmdir?(path: string): Promise<void>;
   readBinary(path: string): Promise<ArrayBuffer>;
-  writeBinary(path: string, data: ArrayBuffer): Promise<void>;
+  writeBinary(path: string, data: ArrayBuffer, options?: VaultWriteOptions): Promise<void>;
   trashFile(path: string): Promise<void>;
 }
 
@@ -112,7 +119,7 @@ interface SyncRunContext {
   mkdir: (path: string) => Promise<void>;
   rmdir?: (path: string) => Promise<void>;
   readBinary: (path: string) => Promise<ArrayBuffer>;
-  writeBinary: (path: string, data: ArrayBuffer) => Promise<void>;
+  writeBinary: (path: string, data: ArrayBuffer, options?: VaultWriteOptions) => Promise<void>;
   trashFile: (path: string) => Promise<void>;
 }
 
@@ -120,6 +127,7 @@ interface EmptyDirRunTracker {
   onLocalTrashed: (diskPath: string) => void;
   onLocalWritten: (diskPath: string) => void;
   onRemoteUploaded: (canonicalPath: string) => void;
+  onConfigUpdated?: () => void;
 }
 
 const ECHO_SUPPRESSION_MS = 3000;
@@ -131,6 +139,34 @@ const DEFAULT_MASS_DELETE_RATIO = 0.5;
 const DEFAULT_EMPTY_SIDE_GUARD_MIN_MANIFEST = 5;
 const DEFAULT_E2EE_BACKFILL_MAX_FILES = 50;
 const DEFAULT_E2EE_BACKFILL_MAX_BYTES = 16 * 1024 * 1024;
+const BAIDU_SINGLE_CHUNK_MAX_BYTES = 4 * 1024 * 1024;
+const MAX_STALE_CONFIG_HASH_BYTES = 2 * 1024 * 1024;
+const FUTURE_LOCAL_MTIME_SKEW_TOLERANCE_MS = 300_000; // 5 min tolerance against future-clock devices
+
+function resolveRemoteContentMtimeMs(serverMtimeSec: number, localMtimeSec?: number): number {
+  const serverMs =
+    typeof serverMtimeSec === "number" && Number.isFinite(serverMtimeSec) && serverMtimeSec > 0
+      ? serverMtimeSec * 1000
+      : 0;
+  if (typeof localMtimeSec === "number" && Number.isFinite(localMtimeSec) && localMtimeSec > 0) {
+    const localMs = localMtimeSec * 1000;
+    if (serverMs > 0 && localMs > serverMs + FUTURE_LOCAL_MTIME_SKEW_TOLERANCE_MS) {
+      return serverMs;
+    }
+    return localMs;
+  }
+  return serverMs;
+}
+
+function resolveUploadedServerMtimeMs(res: BaiduCreateResponse): number {
+  if (typeof res.server_mtime === "number" && Number.isFinite(res.server_mtime) && res.server_mtime > 0) {
+    return res.server_mtime * 1000;
+  }
+  if (typeof res.mtime === "number" && Number.isFinite(res.mtime) && res.mtime > 0) {
+    return res.mtime * 1000;
+  }
+  return Math.floor(Date.now() / 1000) * 1000;
+}
 
 function buffersEqual(a: ArrayBuffer, b: ArrayBuffer): boolean {
   if (a.byteLength !== b.byteLength) return false;
@@ -147,6 +183,7 @@ export type StaleSyncResolution = "trust-cloud" | "merge-upload";
 export interface StaleGuardInfo {
   reason: "empty-baseline" | "stale-days";
   uploadCount: number;
+  conflictCount: number;
   remoteCount: number;
   staleDays: number;
   samplePaths: string[];
@@ -164,6 +201,8 @@ export interface SyncRunResult {
   massDeleteAborted?: boolean;
   manifestCorrupted?: boolean;
   staleGuardAborted?: boolean;
+  configUpdated?: boolean;
+  staleConfigRestored?: number;
 }
 
 export function normalizeAndValidateRemoteBasePath(raw: string): {
@@ -248,6 +287,9 @@ export class SyncEngine {
   private lastRunManifestCorrupted = false;
   private lastRunStaleGuardAborted = false;
   private lastStaleGuardInfo: StaleGuardInfo | null = null;
+  private staleConfigWritebacks = new Map<string, { staleMd5: string; cloudMd5: string }>();
+  private configReloadRecommended = false;
+  private readonly cleanConfigDir: string;
   private readonly tombstones: TombstoneManager;
 
   private readonly fsMetaTimeoutMs: number;
@@ -271,6 +313,12 @@ export class SyncEngine {
     options: SyncEngineOptions = {}
   ) {
     const settings = this.getSettings();
+    this.cleanConfigDir = (this.vault.configDir || "")
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/^\/+/, "")
+      .replace(/\/+$/, "")
+      .normalize("NFC");
     this.filter = new SyncFilter(settings, this.vault.configDir, pluginDir);
     this.uploader = new BaiduUploader(this.client);
     this.downloader = new BaiduDownloader(this.client);
@@ -372,6 +420,24 @@ export class SyncEngine {
 
   getLastStaleGuardInfo(): StaleGuardInfo | null {
     return this.lastStaleGuardInfo ? { ...this.lastStaleGuardInfo, samplePaths: [...this.lastStaleGuardInfo.samplePaths] } : null;
+  }
+
+  isConfigReloadRecommended(): boolean {
+    return this.configReloadRecommended;
+  }
+
+  clearConfigReloadRecommended(): void {
+    this.configReloadRecommended = false;
+  }
+
+  private isConfigDirPath(relPath: string): boolean {
+    if (!this.cleanConfigDir) return false;
+    const norm = relPath
+      .replace(/\\/g, "/")
+      .replace(/^\/+/, "")
+      .replace(/\/+$/, "")
+      .normalize("NFC");
+    return norm === this.cleanConfigDir || norm.startsWith(`${this.cleanConfigDir}/`);
   }
 
   getTombstoneManager(): TombstoneManager {
@@ -546,9 +612,9 @@ export class SyncEngine {
         this.runVaultOp(ctx, `readBinary(${path})`, this.fsBinaryTimeoutMs, () =>
           this.vault.readBinary(path)
         ),
-      writeBinary: (path: string, data: ArrayBuffer) =>
+      writeBinary: (path: string, data: ArrayBuffer, options?: VaultWriteOptions) =>
         this.runVaultOp(ctx, `writeBinary(${path})`, this.fsBinaryTimeoutMs, () =>
-          this.vault.writeBinary(path, data)
+          this.vault.writeBinary(path, data, options)
         ),
       trashFile: (path: string) =>
         this.runVaultOp(ctx, `trashFile(${path})`, this.fsMetaTimeoutMs, () =>
@@ -795,7 +861,8 @@ export class SyncEngine {
   }
 
   /**
-   * Budgeted lazy backfill of plaintext `localMd5` for legacy E2EE manifest entries (<= v1.1.4).
+   * Budgeted lazy backfill of plaintext `localMd5` for legacy manifest entries missing `localMd5`
+   * (covers both E2EE <= v1.1.4 and plaintext manifests where Baidu returned obfuscated `md5`).
    * Processes at most `e2eeMd5BackfillMaxFiles` (default 50) and `e2eeMd5BackfillMaxBytes` (default 16MB)
    * per sync run with zero network traffic so mobile vaults upgrade smoothly without stalling.
    */
@@ -806,7 +873,6 @@ export class SyncEngine {
     ctx: SyncRunContext
   ): Promise<number> {
     if (
-      !settings.enableE2EE ||
       this.e2eeMd5BackfillMaxFiles <= 0 ||
       this.e2eeMd5BackfillMaxBytes <= 0
     ) {
@@ -883,9 +949,11 @@ export class SyncEngine {
 
   /**
    * Lazily computes local plaintext MD5 ONLY for files that actually need content verification:
-   * 1. Plaintext same-size dedup when manifest is absent or both sides changed.
-   * 2. `!remote` files with drifted local mtime vs manifest (prevents false resurrection under both plaintext & E2EE).
-   * 3. `!remote` files matching a cloud tombstone path with recorded hash (verifies exact deleted content).
+   * 1. Any tracked file with same size & drifted local mtime vs manifest (both plaintext & E2EE,
+   *    whether remote exists or not — prevents mtime drift from triggering false conflicts/uploads).
+   * 2. Any `.obsidian` config file guarded against same-session stale-RAM writeback whose local stat changed.
+   * 3. Plaintext same-size dedup when manifest is absent or both sides changed.
+   * 4. `!remote` files matching a cloud tombstone path with recorded hash (verifies exact deleted content).
    */
   private async populateCandidateLocalMd5(
     localFiles: Map<string, LocalFileInfo>,
@@ -907,9 +975,35 @@ export class SyncEngine {
 
       let needsLocalHash = false;
 
-      if (remote) {
-        // Case 1: Plaintext dedup when both sides exist with equal size
-        if (!settings.enableE2EE && remote.md5 && local.size === remote.size) {
+      // Case 1: Drifted local mtime with unchanged size against manifest baseline (both remote-present & remote-absent, plaintext & E2EE)
+      if (
+        manifestItem &&
+        local.size === manifestItem.size &&
+        Math.abs(local.mtime - manifestItem.mtime) > 1000 &&
+        Boolean(getBaselinePlainMd5(manifestItem, settings.enableE2EE))
+      ) {
+        needsLocalHash = true;
+      }
+
+      if (!needsLocalHash && remote) {
+        // Case 2: Same-session stale-RAM .obsidian config writeback guard (size may differ from downloaded V2)
+        if (
+          this.staleConfigWritebacks.has(canonicalKey) &&
+          local.size <= MAX_STALE_CONFIG_HASH_BYTES &&
+          (!manifestItem ||
+            Math.abs(local.mtime - manifestItem.mtime) > 1000 ||
+            local.size !== manifestItem.size)
+        ) {
+          needsLocalHash = true;
+        }
+
+        // Case 3: Plaintext dedup when both sides exist with equal size and standard hex remote MD5
+        if (
+          !needsLocalHash &&
+          !settings.enableE2EE &&
+          isStandardHexMd5(remote.md5) &&
+          local.size === remote.size
+        ) {
           if (!manifestItem) {
             needsLocalHash = true;
           } else {
@@ -930,19 +1024,9 @@ export class SyncEngine {
             }
           }
         }
-      } else {
-        // Case 2: Remote absent — verify drifted mtime against manifest plaintext hash
+      } else if (!needsLocalHash && !remote) {
+        // Case 4: Remote absent — verify content hash against cloud tombstone
         if (
-          manifestItem &&
-          local.size === manifestItem.size &&
-          Math.abs(local.mtime - manifestItem.mtime) > 1000 &&
-          Boolean(getBaselinePlainMd5(manifestItem, settings.enableE2EE))
-        ) {
-          needsLocalHash = true;
-        }
-        // Case 3: Remote absent — verify content hash against cloud tombstone
-        if (
-          !needsLocalHash &&
           tombstone &&
           Boolean(tombstone.deletedHash) &&
           (tombstone.deletedSize === undefined || local.size === tombstone.deletedSize)
@@ -1180,9 +1264,40 @@ export class SyncEngine {
           conflictStrategy: settings.conflictStrategy,
           enableE2EE: settings.enableE2EE,
           tombstones: mergedTombstones,
-          currentDeviceId
+          currentDeviceId,
+          configDir: this.cleanConfigDir,
+          preferRemoteOnNoManifestConflict: true
         }
       );
+
+      // Step 3.4: Same-session stale-RAM .obsidian config writeback guard.
+      // If Obsidian or a community plugin flushes its pre-download in-memory config back to disk
+      // before the app has been reloaded, intercept the regression and restore the cloud version.
+      let staleConfigRestored = 0;
+      if (this.staleConfigWritebacks.size > 0) {
+        plans = plans.map((p) => {
+          if (
+            (p.action === "UPLOAD" || p.action === "CONFLICT") &&
+            p.remote &&
+            p.local?.md5 &&
+            this.isConfigDirPath(p.path)
+          ) {
+            const guard = this.staleConfigWritebacks.get(p.path.normalize("NFC"));
+            if (guard && p.local.md5.toLowerCase() === guard.staleMd5) {
+              staleConfigRestored++;
+              this.addLog("warn", t("engine.staleConfigWritebackRestored", { path: p.path }));
+              return {
+                ...p,
+                action: "DOWNLOAD",
+                winner: "remote",
+                isStaleConfigRestore: true,
+                reason: t("plan.staleConfigWritebackRestore")
+              };
+            }
+          }
+          return p;
+        });
+      }
 
       // Step 3.5: Bidirectional mass-deletion safety circuit breaker
       // Tombstone-verified local deletions are explicitly corroborated by another device's deletion
@@ -1257,6 +1372,38 @@ export class SyncEngine {
 
       // Step 3.6: Layer 3 Stale-Device & Empty-Baseline Wakeup Guard
       const unexplainedLocalOnlyUploads = plans.filter((p) => p.action === "UPLOAD" && !p.remote);
+      const remoteOverwriteUploads = plans.filter((p) => p.action === "UPLOAD" && Boolean(p.remote));
+      const conflictPlans = plans.filter((p) => {
+        if (p.action !== "CONFLICT") return false;
+        // Any conflict where local would overwrite cloud main is always risky
+        if (p.winner === "local") return true;
+        if (!p.local || !p.remote) return true;
+
+        const rSize = p.remote.size;
+        const lSize = p.local.size;
+
+        if (settings.enableE2EE) {
+          // Under E2EE, identical files on an empty baseline emit CONFLICT(winner=remote) before
+          // download+decrypt buffersEqual verification. Only treat as confirmed conflict when
+          // ciphertext size proves contents definitely differ.
+          return (
+            rSize !== lSize + E2EE_V2_OVERHEAD &&
+            rSize !== lSize + E2EE_V1_OVERHEAD &&
+            rSize !== lSize
+          );
+        }
+
+        // Plaintext: different byte length proves divergence immediately
+        if (rSize !== lSize) return true;
+
+        // Same byte length: if remote.md5 is a standard 32-hex single-chunk MD5, planner already
+        // filtered identical files via isPlaintextIdentical so remaining CONFLICT is proven different.
+        // If Baidu returned an obfuscated MD5 (non-hex char) or multi-chunk >4MB MD5, allow
+        // winner=remote CONFLICT through to buffersEqual check so baseline resets never false-abort.
+        return isStandardHexMd5(p.remote.md5) && lSize <= BAIDU_SINGLE_CHUNK_MAX_BYTES;
+      });
+      const riskyOverwritePlans = [...conflictPlans, ...remoteOverwriteUploads];
+      const allRiskyPlans = [...unexplainedLocalOnlyUploads, ...riskyOverwritePlans];
       const staleThresholdDays =
         typeof settings.staleSyncThresholdDays === "number" && Number.isFinite(settings.staleSyncThresholdDays)
           ? Math.max(0, settings.staleSyncThresholdDays)
@@ -1268,20 +1415,21 @@ export class SyncEngine {
       const isEmptyBaselineToPopulatedRemote =
         trackedCount === 0 &&
         remoteFiles.size > 0 &&
-        unexplainedLocalOnlyUploads.length > 0;
-      const isStaleDeviceWithUploads =
+        allRiskyPlans.length > 0;
+      const isStaleDeviceWithRiskyWrites =
         staleThresholdDays > 0 &&
         lastSyncTime > 0 &&
         elapsedSinceLastSync >= staleThresholdDays * 86_400_000 &&
-        unexplainedLocalOnlyUploads.length > 0;
+        allRiskyPlans.length > 0;
 
-      if (isEmptyBaselineToPopulatedRemote || isStaleDeviceWithUploads) {
+      if (isEmptyBaselineToPopulatedRemote || isStaleDeviceWithRiskyWrites) {
         if (!options.staleResolution) {
-          const samplePaths = unexplainedLocalOnlyUploads.slice(0, 5).map((p) => p.path);
+          const samplePaths = allRiskyPlans.slice(0, 5).map((p) => p.path);
           this.lastRunStaleGuardAborted = true;
           this.lastStaleGuardInfo = {
             reason: isEmptyBaselineToPopulatedRemote ? "empty-baseline" : "stale-days",
             uploadCount: unexplainedLocalOnlyUploads.length,
+            conflictCount: riskyOverwritePlans.length,
             remoteCount: remoteFiles.size,
             staleDays,
             samplePaths
@@ -1289,11 +1437,13 @@ export class SyncEngine {
           const msg = isEmptyBaselineToPopulatedRemote
             ? t("engine.staleGuardEmptyBaselineAborted", {
                 uploadCount: unexplainedLocalOnlyUploads.length,
+                conflictCount: riskyOverwritePlans.length,
                 remoteCount: remoteFiles.size
               })
             : t("engine.staleGuardOfflineAborted", {
                 days: staleDays,
-                uploadCount: unexplainedLocalOnlyUploads.length
+                uploadCount: unexplainedLocalOnlyUploads.length,
+                conflictCount: riskyOverwritePlans.length
               });
           const detail = samplePaths.length > 0 ? samplePaths.join(", ") : undefined;
           this.addLog("error", msg, detail);
@@ -1304,6 +1454,7 @@ export class SyncEngine {
         if (options.staleResolution === "trust-cloud") {
           let trashedLocalOnly = 0;
           let restoredRemoteDeletes = 0;
+          let overwrittenFromCloud = 0;
           plans = plans.map((p) => {
             if (p.action === "UPLOAD" && !p.remote) {
               trashedLocalOnly++;
@@ -1322,20 +1473,30 @@ export class SyncEngine {
                 reason: t("plan.trustCloudRestoreRemote")
               };
             }
+            if ((p.action === "CONFLICT" || (p.action === "UPLOAD" && Boolean(p.remote))) && p.remote) {
+              overwrittenFromCloud++;
+              return {
+                ...p,
+                action: "DOWNLOAD",
+                winner: "remote",
+                trashLocalBeforeDownload: true,
+                reason: t("plan.trustCloudOverwriteLocal")
+              };
+            }
             return p;
           });
           this.addLog(
             "warn",
             t("engine.staleTrustCloudApplied", {
               trashed: trashedLocalOnly,
-              restored: restoredRemoteDeletes
+              restored: restoredRemoteDeletes + overwrittenFromCloud
             })
           );
         } else if (options.staleResolution === "merge-upload") {
           this.addLog(
             "warn",
             t("engine.staleMergeUploadApplied", {
-              count: unexplainedLocalOnlyUploads.length
+              count: allRiskyPlans.length
             })
           );
         }
@@ -1439,6 +1600,7 @@ export class SyncEngine {
       const trashedLocalPaths: string[] = [];
       const uploadedRemotePaths = new Set<string>();
       const taintedRemoteDirs = new Set<string>();
+      let configUpdatedCount = 0;
       const markAncestorsTainted = (relPath: string): void => {
         for (const anc of getStrictAncestorDirs(relPath)) {
           taintedRemoteDirs.add(anc);
@@ -1455,6 +1617,9 @@ export class SyncEngine {
         },
         onRemoteUploaded: (canonicalPath: string) => {
           uploadedRemotePaths.add(canonicalPath.normalize("NFC"));
+        },
+        onConfigUpdated: () => {
+          configUpdatedCount++;
         }
       };
       this.setState("syncing", t("engine.syncProgress", { done: 0, total: totalOps }));
@@ -1666,8 +1831,19 @@ export class SyncEngine {
       });
       this.addLog(stats.errors > 0 ? "warn" : "success", summary);
 
+      const configUpdated = configUpdatedCount > 0 || staleConfigRestored > 0;
+      if (configUpdated) {
+        this.configReloadRecommended = true;
+        this.addLog("info", t("engine.configReloadHint"));
+      }
+
       this.setState("idle", t("engine.stateComplete"));
-      return { success: stats.errors === 0, stats };
+      return {
+        success: stats.errors === 0,
+        stats,
+        configUpdated: configUpdated || undefined,
+        staleConfigRestored: staleConfigRestored > 0 ? staleConfigRestored : undefined
+      };
     } catch (err: unknown) {
       if (err instanceof BridgeDeadlockError || ctx.bridgeDead) {
         const msg = t("engine.bridgeDeadlock");
@@ -1812,20 +1988,24 @@ export class SyncEngine {
         const localPlainMd5 = md5(buffer);
         const res = await this.uploader.uploadFile(item.remotePath, buffer, {
           enableE2EE: settings.enableE2EE,
-          e2eePassword: settings.e2eePassword
+          e2eePassword: settings.e2eePassword,
+          localMtimeMs: localMtime
         });
 
         if (!ctx.isCurrent()) {
           return "none";
         }
 
+        if (this.isConfigDirPath(item.path)) {
+          this.staleConfigWritebacks.delete(item.path.normalize("NFC"));
+        }
         this.tombstones.clearOwnEntry(item.path);
         emptyDirTracker?.onRemoteUploaded(item.path);
         this.manifest.set({
           path: item.path,
           remotePath: item.remotePath,
           mtime: localMtime,
-          remoteMtime: (res.mtime || Math.floor(Date.now() / 1000)) * 1000,
+          remoteMtime: resolveUploadedServerMtimeMs(res),
           md5: res.md5 || "",
           localMd5: localPlainMd5,
           size: localSize,
@@ -1868,9 +2048,46 @@ export class SyncEngine {
           return "skipped";
         }
 
+        const isConfigFile = this.isConfigDirPath(item.path);
+        const downloadedPlainMd5 = md5(buffer);
+        let prevLocalConfigMd5: string | undefined;
+        if (isConfigFile && !item.isStaleConfigRestore && currentStat && currentStat.type === "file") {
+          if (item.local?.md5) {
+            prevLocalConfigMd5 = item.local.md5.toLowerCase();
+          } else if (
+            item.manifest &&
+            item.local &&
+            item.local.size === item.manifest.size &&
+            Math.abs(item.local.mtime - item.manifest.mtime) <= 1000
+          ) {
+            prevLocalConfigMd5 = getBaselinePlainMd5(item.manifest, settings.enableE2EE);
+          } else if (currentStat.size <= MAX_STALE_CONFIG_HASH_BYTES) {
+            try {
+              const prevBuf = await ctx.readBinary(localDiskPath);
+              if (!ctx.isCurrent()) return "none";
+              prevLocalConfigMd5 = md5(prevBuf).toLowerCase();
+            } catch (err: unknown) {
+              if (err instanceof BridgeDeadlockError || err instanceof QueueCancelledError) {
+                throw err;
+              }
+            }
+          }
+        }
+
+        if (item.trashLocalBeforeDownload && currentStat && currentStat.type === "file") {
+          this.markSyncWrite(localDiskPath);
+          await ctx.trashFile(localDiskPath);
+          this.markSyncWrite(localDiskPath);
+        }
+
+        const targetMtime = getRemoteContentMtime(item.remote);
         await this.ensureParentDir(localDiskPath, ensuredDirs, ctx);
         this.markSyncWrite(localDiskPath);
-        await ctx.writeBinary(localDiskPath, buffer);
+        await ctx.writeBinary(
+          localDiskPath,
+          buffer,
+          targetMtime > 0 ? { mtime: targetMtime } : undefined
+        );
         this.markSyncWrite(localDiskPath);
         emptyDirTracker?.onLocalWritten(localDiskPath);
         const stat = await ctx.stat(localDiskPath);
@@ -1879,13 +2096,33 @@ export class SyncEngine {
           return "none";
         }
 
+        if (isConfigFile) {
+          const canonicalKey = item.path.normalize("NFC");
+          const existingGuard = this.staleConfigWritebacks.get(canonicalKey);
+          if (item.isStaleConfigRestore && existingGuard) {
+            this.staleConfigWritebacks.set(canonicalKey, {
+              staleMd5: existingGuard.staleMd5,
+              cloudMd5: downloadedPlainMd5.toLowerCase()
+            });
+          } else if (
+            prevLocalConfigMd5 &&
+            prevLocalConfigMd5 !== downloadedPlainMd5.toLowerCase()
+          ) {
+            this.staleConfigWritebacks.set(canonicalKey, {
+              staleMd5: prevLocalConfigMd5,
+              cloudMd5: downloadedPlainMd5.toLowerCase()
+            });
+          }
+          emptyDirTracker?.onConfigUpdated?.();
+        }
+
         this.manifest.set({
           path: item.path,
           remotePath: item.remotePath,
-          mtime: stat?.mtime || Date.now(),
+          mtime: stat?.mtime || targetMtime || Date.now(),
           remoteMtime: item.remote.mtime,
           md5: item.remote.md5 || "",
-          localMd5: md5(buffer),
+          localMd5: downloadedPlainMd5,
           size: buffer.byteLength,
           remoteSize: item.remote.size,
           fsId: item.remote.fsId
@@ -1949,28 +2186,40 @@ export class SyncEngine {
         const conflictPath = await this.resolveUniqueConflictPath(item.path, remoteFiles, ctx);
         const cleanBase = normalizeRemoteBase(settings.remoteBasePath);
         const conflictRemotePath = `${cleanBase}/${conflictPath}`;
-        const winner = item.winner ?? (preLocalStat.mtime >= item.remote.mtime ? "local" : "remote");
+        const remoteEditMtime = getRemoteContentMtime(item.remote);
+        const winner =
+          item.winner ??
+          (this.isConfigDirPath(item.path)
+            ? "remote"
+            : preLocalStat.mtime >= remoteEditMtime
+              ? "local"
+              : "remote");
 
         await this.ensureParentDir(conflictPath, ensuredDirs, ctx);
 
         if (winner === "local") {
           // Preserve remote version as conflict copy locally & remotely, then push local as main
           this.markSyncWrite(conflictPath);
-          await ctx.writeBinary(conflictPath, remoteBuffer);
+          await ctx.writeBinary(
+            conflictPath,
+            remoteBuffer,
+            remoteEditMtime > 0 ? { mtime: remoteEditMtime } : undefined
+          );
           this.markSyncWrite(conflictPath);
           emptyDirTracker?.onLocalWritten(conflictPath);
           const conflictStat = await ctx.stat(conflictPath);
           const conflictUploadRes = await this.uploader.uploadFile(conflictRemotePath, remoteBuffer, {
             enableE2EE: settings.enableE2EE,
-            e2eePassword: settings.e2eePassword
+            e2eePassword: settings.e2eePassword,
+            localMtimeMs: remoteEditMtime > 0 ? remoteEditMtime : conflictStat?.mtime
           });
           if (!ctx.isCurrent()) return "none";
           emptyDirTracker?.onRemoteUploaded(conflictPath);
           this.manifest.set({
             path: conflictPath,
             remotePath: conflictRemotePath,
-            mtime: conflictStat?.mtime || Date.now(),
-            remoteMtime: (conflictUploadRes.mtime || Math.floor(Date.now() / 1000)) * 1000,
+            mtime: conflictStat?.mtime || remoteEditMtime || Date.now(),
+            remoteMtime: resolveUploadedServerMtimeMs(conflictUploadRes),
             md5: conflictUploadRes.md5 || "",
             localMd5: remotePlainMd5,
             size: remoteBuffer.byteLength,
@@ -1980,9 +2229,13 @@ export class SyncEngine {
 
           const mainUploadRes = await this.uploader.uploadFile(item.remotePath, localBuffer, {
             enableE2EE: settings.enableE2EE,
-            e2eePassword: settings.e2eePassword
+            e2eePassword: settings.e2eePassword,
+            localMtimeMs: preLocalStat.mtime
           });
           if (!ctx.isCurrent()) return "none";
+          if (this.isConfigDirPath(item.path)) {
+            this.staleConfigWritebacks.delete(item.path.normalize("NFC"));
+          }
           emptyDirTracker?.onRemoteUploaded(item.path);
           // Record preLocalStat.mtime (exact mtime of localBuffer), NOT post-upload stat,
           // so edits made while uploading are detected and synced on the next run.
@@ -1990,7 +2243,7 @@ export class SyncEngine {
             path: item.path,
             remotePath: item.remotePath,
             mtime: preLocalStat.mtime,
-            remoteMtime: (mainUploadRes.mtime || Math.floor(Date.now() / 1000)) * 1000,
+            remoteMtime: resolveUploadedServerMtimeMs(mainUploadRes),
             md5: mainUploadRes.md5 || "",
             localMd5: localPlainMd5,
             size: localBuffer.byteLength,
@@ -2012,21 +2265,26 @@ export class SyncEngine {
 
           // Preserve local version as conflict copy locally & remotely, then apply remote as main
           this.markSyncWrite(conflictPath);
-          await ctx.writeBinary(conflictPath, localBuffer);
+          await ctx.writeBinary(
+            conflictPath,
+            localBuffer,
+            preLocalStat.mtime > 0 ? { mtime: preLocalStat.mtime } : undefined
+          );
           this.markSyncWrite(conflictPath);
           emptyDirTracker?.onLocalWritten(conflictPath);
           const conflictStat = await ctx.stat(conflictPath);
           const conflictUploadRes = await this.uploader.uploadFile(conflictRemotePath, localBuffer, {
             enableE2EE: settings.enableE2EE,
-            e2eePassword: settings.e2eePassword
+            e2eePassword: settings.e2eePassword,
+            localMtimeMs: preLocalStat.mtime
           });
           if (!ctx.isCurrent()) return "none";
           emptyDirTracker?.onRemoteUploaded(conflictPath);
           this.manifest.set({
             path: conflictPath,
             remotePath: conflictRemotePath,
-            mtime: conflictStat?.mtime || Date.now(),
-            remoteMtime: (conflictUploadRes.mtime || Math.floor(Date.now() / 1000)) * 1000,
+            mtime: conflictStat?.mtime || preLocalStat.mtime || Date.now(),
+            remoteMtime: resolveUploadedServerMtimeMs(conflictUploadRes),
             md5: conflictUploadRes.md5 || "",
             localMd5: localPlainMd5,
             size: localBuffer.byteLength,
@@ -2047,14 +2305,25 @@ export class SyncEngine {
           }
 
           this.markSyncWrite(localDiskPath);
-          await ctx.writeBinary(localDiskPath, remoteBuffer);
+          await ctx.writeBinary(
+            localDiskPath,
+            remoteBuffer,
+            remoteEditMtime > 0 ? { mtime: remoteEditMtime } : undefined
+          );
           this.markSyncWrite(localDiskPath);
           const mainStat = await ctx.stat(localDiskPath);
           if (!ctx.isCurrent()) return "none";
+          if (this.isConfigDirPath(item.path)) {
+            this.staleConfigWritebacks.set(item.path.normalize("NFC"), {
+              staleMd5: localPlainMd5.toLowerCase(),
+              cloudMd5: remotePlainMd5.toLowerCase()
+            });
+            emptyDirTracker?.onConfigUpdated?.();
+          }
           this.manifest.set({
             path: item.path,
             remotePath: item.remotePath,
-            mtime: mainStat?.mtime || Date.now(),
+            mtime: mainStat?.mtime || remoteEditMtime || Date.now(),
             remoteMtime: item.remote.mtime,
             md5: item.remote.md5 || "",
             localMd5: remotePlainMd5,
@@ -2097,14 +2366,19 @@ export class SyncEngine {
 
         await this.ensureParentDir(conflictPath, ensuredDirs, ctx);
         this.markSyncWrite(conflictPath);
-        await ctx.writeBinary(conflictPath, localBuffer);
+        await ctx.writeBinary(
+          conflictPath,
+          localBuffer,
+          preLocalStat.mtime > 0 ? { mtime: preLocalStat.mtime } : undefined
+        );
         this.markSyncWrite(conflictPath);
         emptyDirTracker?.onLocalWritten(conflictPath);
         const conflictStat = await ctx.stat(conflictPath);
 
         const conflictUploadRes = await this.uploader.uploadFile(conflictRemotePath, localBuffer, {
           enableE2EE: settings.enableE2EE,
-          e2eePassword: settings.e2eePassword
+          e2eePassword: settings.e2eePassword,
+          localMtimeMs: preLocalStat.mtime
         });
         if (!ctx.isCurrent()) return "none";
 
@@ -2113,8 +2387,8 @@ export class SyncEngine {
         this.manifest.set({
           path: conflictPath,
           remotePath: conflictRemotePath,
-          mtime: conflictStat?.mtime || Date.now(),
-          remoteMtime: (conflictUploadRes.mtime || Math.floor(Date.now() / 1000)) * 1000,
+          mtime: conflictStat?.mtime || preLocalStat.mtime || Date.now(),
+          remoteMtime: resolveUploadedServerMtimeMs(conflictUploadRes),
           md5: conflictUploadRes.md5 || "",
           localMd5: localPlainMd5,
           size: localBuffer.byteLength,
@@ -2293,7 +2567,8 @@ export class SyncEngine {
               // Explicitly upload with enableE2EE: false -> Pure Plaintext
               const localPlainMd5 = md5(buffer);
               const res = await this.uploader.uploadFile(remotePath, buffer, {
-                enableE2EE: false
+                enableE2EE: false,
+                localMtimeMs: localMtime
               });
 
               if (!ctx.isCurrent()) return;
@@ -2302,7 +2577,7 @@ export class SyncEngine {
                 path: canonicalPath,
                 remotePath: remotePath,
                 mtime: localMtime,
-                remoteMtime: (res.mtime || Math.floor(Date.now() / 1000)) * 1000,
+                remoteMtime: resolveUploadedServerMtimeMs(res),
                 md5: res.md5 || "",
                 localMd5: localPlainMd5,
                 size: buffer.byteLength,
@@ -2886,10 +3161,12 @@ export class SyncEngine {
         continue;
       }
 
+      const serverMtimeSec = item.server_mtime || 0;
       result.set(relativePath, {
         path: relativePath,
         remotePath: item.path,
-        mtime: (item.server_mtime || 0) * 1000,
+        mtime: serverMtimeSec * 1000,
+        contentMtime: resolveRemoteContentMtimeMs(serverMtimeSec, item.local_mtime),
         size: item.size || 0,
         fsId: item.fs_id,
         md5: item.md5

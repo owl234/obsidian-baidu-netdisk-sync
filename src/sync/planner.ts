@@ -24,7 +24,8 @@ export interface LocalFileInfo {
 export interface RemoteFileInfo {
   path: string; // Relative path
   remotePath: string; // Absolute path on Baidu Netdisk
-  mtime: number;
+  mtime: number; // Server modification time in ms (change detection against manifest.remoteMtime)
+  contentMtime?: number; // Sanitized real edit timestamp in ms (from Baidu local_mtime, clamped to server_mtime)
   size: number;
   fsId: string | number;
   md5?: string;
@@ -37,6 +38,10 @@ export interface SyncPlanItem {
   reason: string;
   winner?: "local" | "remote";
   tombstoneVerified?: boolean;
+  /** When true on DOWNLOAD, move the existing local file to .trash before writing the cloud version */
+  trashLocalBeforeDownload?: boolean;
+  /** Marks a DOWNLOAD synthesized to undo a same-session stale-RAM .obsidian config writeback */
+  isStaleConfigRestore?: boolean;
   local?: LocalFileInfo;
   remote?: RemoteFileInfo;
   manifest?: ManifestItem;
@@ -48,6 +53,10 @@ export interface SyncPlanOptions {
   enableE2EE?: boolean;
   tombstones?: Map<string, TombstoneEntry>;
   currentDeviceId?: string;
+  /** Vault configDir (e.g. ".obsidian"); conflicts inside configDir always keep cloud as main file */
+  configDir?: string;
+  /** When true, copy-mode conflicts without a manifest baseline keep cloud as main and save local as .conflict */
+  preferRemoteOnNoManifestConflict?: boolean;
 }
 
 function pad2(n: number): string {
@@ -77,6 +86,12 @@ export function buildConflictPath(originalPath: string, date: Date = new Date())
   return `${dir}${fileName}.conflict-${stamp}`;
 }
 
+const STANDARD_HEX_MD5_RE = /^[0-9a-f]{32}$/i;
+
+export function isStandardHexMd5(value: string | undefined): value is string {
+  return typeof value === "string" && STANDARD_HEX_MD5_RE.test(value);
+}
+
 function isPlaintextIdentical(
   local: LocalFileInfo,
   remote: RemoteFileInfo,
@@ -84,15 +99,15 @@ function isPlaintextIdentical(
 ): boolean {
   if (enableE2EE) return false;
   if (local.size !== remote.size) return false;
-  if (!local.md5 || !remote.md5) return false;
+  if (!isStandardHexMd5(local.md5) || !isStandardHexMd5(remote.md5)) return false;
   return local.md5.toLowerCase() === remote.md5.toLowerCase();
 }
 
 export function getBaselinePlainMd5(manifest: ManifestItem, enableE2EE: boolean): string | undefined {
-  if (manifest.localMd5) {
+  if (isStandardHexMd5(manifest.localMd5)) {
     return manifest.localMd5.toLowerCase();
   }
-  if (!enableE2EE && manifest.md5) {
+  if (!enableE2EE && isStandardHexMd5(manifest.md5)) {
     return manifest.md5.toLowerCase();
   }
   return undefined;
@@ -116,6 +131,27 @@ function isLocalUnchangedAgainstManifest(
   return false;
 }
 
+export function getRemoteContentMtime(remote: RemoteFileInfo): number {
+  if (
+    typeof remote.contentMtime === "number" &&
+    Number.isFinite(remote.contentMtime) &&
+    remote.contentMtime > 0
+  ) {
+    return remote.contentMtime;
+  }
+  return remote.mtime;
+}
+
+function normalizeRelativeDir(dir?: string): string {
+  return (dir || "").trim().replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "").normalize("NFC");
+}
+
+function isUnderConfigDir(path: string, cleanConfigDir: string): boolean {
+  if (!cleanConfigDir) return false;
+  const norm = path.replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "").normalize("NFC");
+  return norm === cleanConfigDir || norm.startsWith(`${cleanConfigDir}/`);
+}
+
 export class SyncPlanner {
   static plan(
     localFiles: Map<string, LocalFileInfo>,
@@ -128,6 +164,8 @@ export class SyncPlanner {
     const enableE2EE = options.enableE2EE ?? false;
     const tombstones = options.tombstones;
     const currentDeviceId = options.currentDeviceId;
+    const cleanConfigDir = normalizeRelativeDir(options.configDir);
+    const preferRemoteOnNoManifestConflict = options.preferRemoteOnNoManifestConflict ?? false;
 
     const plans: SyncPlanItem[] = [];
     const allPaths = new Set<string>([
@@ -161,7 +199,17 @@ export class SyncPlanner {
             continue;
           }
 
-          const winner: "local" | "remote" = local.mtime >= remote.mtime ? "local" : "remote";
+          const isConfigPath = isUnderConfigDir(path, cleanConfigDir);
+          const remoteEditMtime = getRemoteContentMtime(remote);
+          let winner: "local" | "remote";
+          if (isConfigPath) {
+            winner = "remote";
+          } else if (conflictStrategy === "copy" && preferRemoteOnNoManifestConflict) {
+            winner = "remote";
+          } else {
+            winner = local.mtime >= remoteEditMtime ? "local" : "remote";
+          }
+
           if (conflictStrategy === "copy") {
             plans.push({
               path,
@@ -244,7 +292,13 @@ export class SyncPlanner {
             continue;
           }
 
-          const winner: "local" | "remote" = local.mtime >= remote.mtime ? "local" : "remote";
+          const isConfigPath = isUnderConfigDir(path, cleanConfigDir);
+          const remoteEditMtime = getRemoteContentMtime(remote);
+          const winner: "local" | "remote" = isConfigPath
+            ? "remote"
+            : local.mtime >= remoteEditMtime
+              ? "local"
+              : "remote";
           if (conflictStrategy === "copy") {
             plans.push({
               path,

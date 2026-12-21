@@ -107,4 +107,20 @@
     margin-bottom: 12px;
 }
 
+.baidu-sync-notice-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.baidu-sync-notice-actions {
+    display: flex;
+    justify-content: flex-end;
+}
+
+.baidu-sync-notice-btn {
+    cursor: pointer;
+}
+
+
 

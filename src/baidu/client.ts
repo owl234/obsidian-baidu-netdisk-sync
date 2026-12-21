@@ -683,7 +683,8 @@ export class BaiduClient {
     remotePath: string,
     size: number,
     blockList: string[],
-    rapidHashes?: { contentMd5?: string; sliceMd5?: string }
+    rapidHashes?: { contentMd5?: string; sliceMd5?: string },
+    localMtimeSec?: number
   ): Promise<BaiduPrecreateResponse> {
     const fields: Record<string, string> = {
       path: remotePath,
@@ -699,6 +700,13 @@ export class BaiduClient {
     }
     if (rapidHashes?.sliceMd5) {
       fields["slice-md5"] = rapidHashes.sliceMd5;
+    }
+    if (
+      typeof localMtimeSec === "number" &&
+      Number.isFinite(localMtimeSec) &&
+      localMtimeSec > 0
+    ) {
+      fields["local_mtime"] = String(Math.floor(localMtimeSec));
     }
 
     const bodyStr = new URLSearchParams(fields).toString();
@@ -788,16 +796,25 @@ export class BaiduClient {
     remotePath: string,
     size: number,
     uploadid: string,
-    blockList: string[]
+    blockList: string[],
+    localMtimeSec?: number
   ): Promise<BaiduCreateResponse> {
-    const bodyStr = new URLSearchParams({
+    const fields: Record<string, string> = {
       path: remotePath,
       size: size.toString(),
       isdir: "0",
       rtype: "3",
       uploadid: uploadid,
       block_list: JSON.stringify(blockList)
-    }).toString();
+    };
+    if (
+      typeof localMtimeSec === "number" &&
+      Number.isFinite(localMtimeSec) &&
+      localMtimeSec > 0
+    ) {
+      fields["local_mtime"] = String(Math.floor(localMtimeSec));
+    }
+    const bodyStr = new URLSearchParams(fields).toString();
 
     const resp = await this.requestWithRetry(
       (token) => ({

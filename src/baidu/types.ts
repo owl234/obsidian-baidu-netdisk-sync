@@ -103,6 +103,8 @@ export interface BaiduCreateResponse {
   size: number;
   ctime: number;
   mtime: number;
+  server_mtime?: number;
+  local_mtime?: number;
   isdir: number;
 }
 

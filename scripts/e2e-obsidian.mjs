@@ -441,10 +441,13 @@ for (const d of rootList.folders) {
   if (d.startsWith("e2e-")) await removeLocalPath(d);
 }
 await removeLocalPath("attachments");
-await removeLocalPath(configDir + "/snippets/e2e-snippet.css");
 if (await app.vault.adapter.exists(configDir + "/snippets")) {
   const sList = await app.vault.adapter.list(configDir + "/snippets");
-  if (sList.files.length === 0 && sList.folders.length === 0) {
+  for (const sf of sList.files) {
+    if (sf.includes("e2e-")) await removeLocalPath(sf);
+  }
+  const sAfter = await app.vault.adapter.list(configDir + "/snippets");
+  if (sAfter.files.length === 0 && sAfter.folders.length === 0) {
     await removeLocalPath(configDir + "/snippets");
   }
 }
@@ -1004,9 +1007,105 @@ assertTrue((await app.vault.adapter.read("e2e-lww.md")) === lwwRemoteNewer, "LWW
 plugin.settings.conflictStrategy = "copy";
 await plugin.saveSettings();
 
+// Part C: Issue #4 real-Baidu verification (local_mtime roundtrip, mtime-drift MD5 check, .obsidian cloud-wins & stale-RAM restore)
+const pastMs = Math.floor((Date.now() - 3600 * 1000) / 1000) * 1000;
+const driftV1 = "ISSUE4_V1_" + runTag;
+const driftV2 = "ISSUE4_V2_LONGER_DESKTOP_EDIT_" + runTag;
+await app.vault.adapter.writeBinary(
+  "e2e-issue4-mtime.md",
+  new TextEncoder().encode(driftV1).slice().buffer,
+  { mtime: pastMs }
+);
+res = await plugin.engine.startSync(false);
+assertTrue(res.success && res.stats.uploaded >= 1, "Issue #4 historical mtime upload failed: " + JSON.stringify(res));
+
+// Immediate second sync MUST be a pure no-op (verifies Baidu create res.mtime matches list server_mtime when local_mtime is sent)
+const resNoop = await plugin.engine.startSync(false);
+assertTrue(
+  resNoop.success && resNoop.stats.uploaded === 0 && resNoop.stats.downloaded === 0 && resNoop.stats.conflicts === 0,
+  "Immediate sync after local_mtime upload must be 0-op, got: " + JSON.stringify(resNoop)
+);
+
+const itemsAfterPast = await plugin.client.listAll(runBase);
+const pastRemote = itemsAfterPast.find((i) => i.path === runBase + "/e2e-issue4-mtime.md");
+assertTrue(Boolean(pastRemote), "Missing e2e-issue4-mtime.md on Baidu");
+
+// Remote edits to longer v2; local stays identical v1 bytes but drifts mtime into future -> MUST NOT conflict!
+await remoteUploadPlain(plugin, runBase + "/e2e-issue4-mtime.md", driftV2);
+await app.vault.adapter.writeBinary(
+  "e2e-issue4-mtime.md",
+  new TextEncoder().encode(driftV1).slice().buffer,
+  { mtime: Date.now() + 60_000 }
+);
+res = await plugin.engine.startSync(false);
+assertTrue(
+  res.success && res.stats.conflicts === 0 && res.stats.uploaded === 0 && res.stats.downloaded === 1,
+  "Remote-present mtime drift with unchanged bytes must cleanly download without conflict: " + JSON.stringify(res)
+);
+assertTrue(
+  (await app.vault.adapter.read("e2e-issue4-mtime.md")) === driftV2,
+  "Failed to download v2 after mtime drift check"
+);
+
+// .obsidian configDir conflict ALWAYS keeps cloud as main + same-session stale-RAM writeback auto-restore
+const configDir = app.vault.configDir;
+plugin.settings.syncObsidianConfig = true;
+plugin.settings.syncThemes = true;
+await plugin.saveSettings();
+const cfgPath = configDir + "/snippets/e2e-issue4-cfg.css";
+const cfgV1 = "/* v1 " + runTag + " */";
+const cfgV2Remote = "/* v2-desktop-cloud " + runTag + " */";
+const cfgV1Touched = "/* v1-mobile-startup " + runTag + " */";
+await writeLocalText(cfgPath, cfgV1);
+res = await plugin.engine.startSync(false);
+assertTrue(res.success, "Issue #4 config seed sync failed: " + JSON.stringify(res));
+
+await remoteUploadPlain(plugin, runBase + "/" + cfgPath, cfgV2Remote);
+await app.vault.adapter.writeBinary(
+  cfgPath,
+  new TextEncoder().encode(cfgV1Touched).slice().buffer,
+  { mtime: Date.now() + 120_000 }
+);
+res = await plugin.engine.startSync(false);
+assertTrue(res.success && res.stats.conflicts === 1, "Config conflict sync failed: " + JSON.stringify(res));
+assertTrue(res.configUpdated === true, "Expected res.configUpdated === true on config conflict download");
+assertTrue(
+  (await app.vault.adapter.read(cfgPath)) === cfgV2Remote,
+  "Config conflict MUST keep cloud version as main even when local mtime is newer!"
+);
+
+// Simulate same-session stale-RAM writeback of cfgV1Touched -> engine must intercept & restore cfgV2Remote!
+await app.vault.adapter.writeBinary(
+  cfgPath,
+  new TextEncoder().encode(cfgV1Touched).slice().buffer,
+  { mtime: Date.now() + 180_000 }
+);
+res = await plugin.engine.startSync(false);
+assertTrue(
+  res.success && res.staleConfigRestored === 1 && res.stats.uploaded === 0,
+  "Stale-RAM config writeback must be intercepted & restored, got: " + JSON.stringify(res)
+);
+assertTrue(
+  (await app.vault.adapter.read(cfgPath)) === cfgV2Remote,
+  "Stale-RAM config writeback restore did not restore cloud version to disk!"
+);
+
+plugin.engine.clearConfigReloadRecommended();
+plugin.settings.syncObsidianConfig = false;
+await plugin.saveSettings();
+
 return {
-  summary: "copy preserved both edits (" + conflictFiles[0] + ") & LWW applied newer remote cleanly",
-  conflictFile: conflictFiles[0]
+  summary:
+    "copy preserved both edits (" +
+    conflictFiles[0] +
+    "), LWW applied newer remote, Issue #4 local_mtime (remote local_mtime=" +
+    String(pastRemote.local_mtime ?? "n/a") +
+    ", server_mtime=" +
+    String(pastRemote.server_mtime) +
+    "), mtime-drift MD5 check, config cloud-wins & stale-RAM restore all verified",
+  conflictFile: conflictFiles[0],
+  baiduLocalMtime: pastRemote.local_mtime ?? null,
+  baiduServerMtime: pastRemote.server_mtime
 };
 `,
         180000

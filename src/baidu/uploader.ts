@@ -10,6 +10,7 @@ const RAPID_SLICE_SIZE = 256 * 1024; // First 256KB used for Baidu slice-md5
 export interface UploadOptions {
   enableE2EE?: boolean;
   e2eePassword?: string;
+  localMtimeMs?: number;
   onProgress?: (uploadedParts: number, totalParts: number) => void;
 }
 
@@ -55,12 +56,26 @@ export class BaiduUploader {
       rapidHashes = { contentMd5, sliceMd5 };
     }
 
+    const localMtimeSec =
+      typeof options.localMtimeMs === "number" &&
+      Number.isFinite(options.localMtimeMs) &&
+      options.localMtimeMs > 0
+        ? Math.floor(options.localMtimeMs / 1000)
+        : undefined;
+
     // Step 1: Precreate (may complete instantly via rapid upload when return_type === 2)
-    const precreateRes = await this.client.precreate(remotePath, totalSize, blockList, rapidHashes);
+    const precreateRes = await this.client.precreate(
+      remotePath,
+      totalSize,
+      blockList,
+      rapidHashes,
+      localMtimeSec
+    );
 
     if (precreateRes.return_type === 2 && precreateRes.info) {
       const info = precreateRes.info;
       const fallbackName = remotePath.slice(remotePath.lastIndexOf("/") + 1);
+      const serverMtimeSec = info.server_mtime ?? info.mtime ?? Math.floor(Date.now() / 1000);
       return {
         errno: 0,
         fs_id: info.fs_id,
@@ -70,7 +85,9 @@ export class BaiduUploader {
         path: info.path || remotePath,
         size: info.size ?? totalSize,
         ctime: info.ctime ?? Math.floor(Date.now() / 1000),
-        mtime: info.mtime ?? info.server_mtime ?? Math.floor(Date.now() / 1000),
+        mtime: serverMtimeSec,
+        server_mtime: serverMtimeSec,
+        local_mtime: localMtimeSec,
         isdir: info.isdir ?? 0
       };
     }
@@ -101,7 +118,13 @@ export class BaiduUploader {
     }
 
     // Step 3: Commit / Create File
-    const commitRes = await this.client.createFile(remotePath, totalSize, uploadId, blockList);
+    const commitRes = await this.client.createFile(
+      remotePath,
+      totalSize,
+      uploadId,
+      blockList,
+      localMtimeSec
+    );
     return commitRes;
   }
 }
